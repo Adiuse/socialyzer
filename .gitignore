@@ -1,0 +1,44 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment and credentials
+env.sh*
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local runtime
+/backups/
+/cache/
+/data/
+/logs/
+/models/
+/reports/
+/run/
+/tmp/
+
+# Databases and sessions
+*.db
+*.sqlite
+*.sqlite3
+*.session
+*.session-journal
+
+# Frontend dependencies and builds
+node_modules/
+.next/
+dist/
+build/
+
+# IDE and system
+.vscode/
+.idea/
+.DS_Store

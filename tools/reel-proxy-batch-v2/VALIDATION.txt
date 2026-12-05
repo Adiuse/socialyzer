@@ -1,0 +1,16 @@
+Proxy Batch Manager V2 validation
+
+- Python compile: proxy_pool.py, instagram_public.py, webui/app.py — PASS
+- Shell syntax: install.sh, rollback.sh — PASS
+- Targeted proxy/provider tests: 20 passed
+- Batch concurrency: maximum 4 workers tested
+- First HTTP response: 403 accepted as successful path reachability; remaining batch cancelled
+- Batch selection: up to 20 untested candidates, unique target per started candidate
+- Follow-up batch: no previously tested endpoint reused
+- Selected proxy: provider uses exact selected endpoint and does not silently rotate
+- Instagram 429: stops without automatic proxy rotation
+- Direct baseline button/API: removed from both Web UI surfaces and route table
+- Installer: source hash preflight, backup, compile, and rollback flow smoke-tested in an isolated root
+
+The full repository suite was not run in this build sandbox because the optional MCP SDK
+was not installed in its system Python; the two focused proxy test files passed.

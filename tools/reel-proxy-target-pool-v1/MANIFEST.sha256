@@ -1,0 +1,18 @@
+PATCH BASE: reel-proxy-current-source.zip
+Expected source hashes are enforced by install.sh.
+
+EXPECTED ORIGINAL SHA256:
+5054c7acd4cd1687d1c4dac68a60d9261c7727f5dd08c6a92dc6fd93a262fa83  app/src/reel_mcp/proxy_pool.py
+8b7981075b14858a694a062ee272297a0ba5657402ca695c94eed7f7a456a1c4  app/src/reel_mcp/providers/instagram_public.py
+17f6491705ded8bcf2c36b9f933ed71c6cc9e322ad3bd8bb37994d411835c7de  webui/app.py
+77c0a90c56201e5c453217ef55597e4bc672abb2d4d9231685500a2eb02a21ef  webui/index.html
+52c90d7acd96aef65e0fad6f0155e6d5b08631e636689d3d70af5c2753398374  app/tests/test_proxy_pool.py
+f48a0de102bf245fd348213ff13ae91f5fa33e499ec21a4c218a8fc6098a1087  app/tests/test_proxy_provider_rotation.py
+
+PATCH FILE SHA256:
+d7981b55d12f28124d0f67e34cebe94cffc97df481f47eb44953d16fecf4441e  patch/app/src/reel_mcp/proxy_pool.py
+a1e442eb3cc18a1508a81a80b7f7864536858ba8b2dc9eeca450bab345092fe7  patch/app/src/reel_mcp/providers/instagram_public.py
+f780c5f368e1ea861c3fe8169bc0454da27c9eea72b86be7896b92fd92a2e242  patch/webui/app.py
+01954565ed933febd222a233f983daa24cdb8717e56951ed256da502fdea6632  patch/webui/index.html
+ea00d80e81e9db90dc6160755114f64a8575f35858c51c36611cf3d1791dc74c  patch/app/tests/test_proxy_pool.py
+22dfc9a1e5d9b136ae11620c5caa6a0ff4f0114f09d766806b07414b9a0dae3b  patch/app/tests/test_proxy_provider_rotation.py

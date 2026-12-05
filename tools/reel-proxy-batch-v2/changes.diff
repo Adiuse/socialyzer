@@ -1,0 +1,1585 @@
+--- V1/app/src/reel_mcp/proxy_pool.py
++++ V2/app/src/reel_mcp/proxy_pool.py
+@@ -15,9 +15,10 @@
+ import re
+ import subprocess
+ import time
+-from concurrent.futures import ThreadPoolExecutor
++import uuid
++from concurrent.futures import ThreadPoolExecutor, as_completed
+ from pathlib import Path
+-from threading import RLock
++from threading import Event, Lock, RLock
+ from urllib.parse import urlsplit
+ 
+ import httpx
+@@ -38,11 +39,12 @@
+ STALE_TTL = 86400
+ COOLDOWN = 900
+ REFRESH_MIN_INTERVAL = 30
+-MAX_CANDIDATE_ATTEMPTS = 5
+-PROBE_TIMEOUT = 7
++MAX_CANDIDATE_ATTEMPTS = 20
++MAX_BATCH_CANDIDATES = 20
++PROBE_WORKERS = 4
+ TARGET_TIMEOUT = 7
+ VERIFIED_TTL = 1800
+-TARGET_HISTORY_LIMIT = 100
++TARGET_HISTORY_LIMIT = 200
+ MAX_BYTES = 512 * 1024
+ MAX_ENTRIES = 10000
+ _LOCK = RLock()
+@@ -172,6 +174,25 @@
+     return False
+ 
+ 
++def _tested_from_state(state: dict) -> set[str]:
++    """Return every endpoint that has actually started a probe in this pool."""
++    tested: set[str] = set()
++    raw_tested = state.get("tested_proxies", [])
++    if isinstance(raw_tested, list):
++        tested.update(
++            endpoint for item in raw_tested
++            if isinstance(item, str) and (endpoint := parse_proxy(item))
++        )
++    health = state.get("health", {})
++    if isinstance(health, dict):
++        for item, value in health.items():
++            if isinstance(value, dict) and value.get("checked"):
++                endpoint = parse_proxy(item)
++                if endpoint:
++                    tested.add(endpoint)
++    return tested
++
++
+ def _status_from_state(state: dict, now: float | None = None, data_dir: Path | None = None) -> dict:
+     now = time.time() if now is None else now
+     sources = [p for item in state.get("sources", []) if isinstance(item, str) and (p := parse_proxy(item))]
+@@ -182,6 +203,7 @@
+     health = state.get("health", {})
+     health = health if isinstance(health, dict) else {}
+     source_set = set(sources)
++    tested = _tested_from_state(state) & source_set
+     verified_count = sum(
+         1 for proxy, value in health.items()
+         if proxy in source_set and isinstance(value, dict) and value.get("ok") is True
+@@ -190,20 +212,19 @@
+     failed_count = sum(
+         1 for proxy, value in health.items()
+         if proxy in source_set and isinstance(value, dict) and value.get("ok") is False
+-        and float(value.get("until", 0) or 0) > now
+     )
+-    candidate_count = len(source_set)
+     targets = load_targets(data_dir) if data_dir is not None else list(DEFAULT_TEST_TARGETS)
+-    active_targets, target_mode = _active_targets(state, targets)
+-    baseline = state.get("direct_baseline") if isinstance(state.get("direct_baseline"), dict) else None
++    active_batch = state.get("active_batch") if isinstance(state.get("active_batch"), dict) else None
++    last_batch = state.get("last_batch") if isinstance(state.get("last_batch"), dict) else None
+     last_test = state.get("last_target_test") if isinstance(state.get("last_target_test"), dict) else None
+     return {
+         "enabled": enabled(),
+         "protocol": "SOCKS5/TCP",
+-        "candidate_count": candidate_count,
++        "candidate_count": len(source_set),
++        "tested_count": len(tested),
+         "verified_count": verified_count,
+         "failed_count": failed_count,
+-        "untested_count": max(0, candidate_count - verified_count - failed_count),
++        "untested_count": max(0, len(source_set) - len(tested)),
+         "last_refresh_epoch": fetched or None,
+         "last_refresh_age_s": max(0, int(now - fetched)) if fetched else None,
+         "last_successful_saved": bool(last_success),
+@@ -211,42 +232,41 @@
+         "manual_selection_active": bool(manual_selected),
+         "selection_mode": "manual" if manual_selected else ("automatic" if last_success else "unselected"),
+         "target_count": len(targets),
+-        "active_target_count": len(active_targets),
+-        "target_mode": target_mode,
+         "targets_file": str(_targets_path(data_dir)) if data_dir is not None else None,
+-        "direct_baseline": {
+-            "checked_at": baseline.get("checked_at"),
+-            "total": baseline.get("total", 0),
+-            "reachable_count": baseline.get("reachable_count", 0),
+-            "unreachable_count": baseline.get("unreachable_count", 0),
+-            "unreachable_targets": [
+-                item.get("target") for item in baseline.get("results", [])
+-                if isinstance(item, dict) and not item.get("reachable")
+-            ],
+-        } if baseline else None,
++        "active_batch": active_batch,
++        "last_batch": last_batch,
+         "last_target_test": last_test,
+         "source_counts": state.get("source_counts", {}),
+         "last_refresh_error": state.get("last_refresh_error", []),
+     }
+ 
+-
+ def status(data_dir: Path) -> dict:
+     with _LOCK:
+         return _status_from_state(_load(data_dir), data_dir=data_dir)
+ 
+ 
+ def refresh(data_dir: Path, *, force: bool = True) -> dict:
+-    """Refresh GitHub lists only. Never probes proxies or contacts Instagram."""
++    """Refresh GitHub lists only; keep history for endpoints already tested."""
+     with _LOCK:
+         now = time.time()
+         state = _load(data_dir)
+         updated = _refresh_state(state, now, force=force)
++        state.pop("direct_baseline", None)
++        if updated:
++            current_sources = {
++                endpoint for item in state.get("sources", [])
++                if isinstance(item, str) and (endpoint := parse_proxy(item))
++            }
++            state["tested_proxies"] = [
++                endpoint for endpoint in _tested_from_state(state)
++                if endpoint in current_sources
++            ]
+         _save(data_dir, state)
+         result = _status_from_state(state, now, data_dir)
+         result["updated"] = updated
+         result["message"] = (
+-            "SOCKS5 lists refreshed; proxies have not been tested."
+-            if updated else "No new list was loaded; existing cached list was retained."
++            "SOCKS5 lists refreshed. Previously tested endpoints remain marked; newly received endpoints are untested."
++            if updated else "No new list was loaded; the existing cached list and test history were retained."
+         )
+         return result
+ 
+@@ -323,49 +343,105 @@
+     return env
+ 
+ 
+-def _curl_target(proxy: str | None, target: str) -> dict:
+-    """One lightweight HTTPS HEAD request; any HTTP response proves TCP/TLS reachability."""
++def _stop_process(process: subprocess.Popen) -> None:
++    """Terminate a curl process promptly when another worker has already won."""
++    try:
++        if process.poll() is None:
++            process.terminate()
++    except OSError:
++        pass
++    try:
++        process.communicate(timeout=0.5)
++    except subprocess.TimeoutExpired:
++        try:
++            process.kill()
++        except OSError:
++            pass
++        try:
++            process.communicate(timeout=0.5)
++        except subprocess.SubprocessError:
++            pass
++    except (OSError, subprocess.SubprocessError):
++        pass
++
++
++def _curl_target(proxy: str | None, target: str, cancel_event: Event | None = None) -> dict:
++    """Make one verified HTTPS HEAD request; any HTTP response proves path reachability.
++
++    Redirects are deliberately not followed: the probe is assigned one hostname and
++    must not silently fan out to another destination. HTTP 3xx/4xx/5xx are valid
++    reachability responses; TLS verification and SOCKS5 remote DNS stay enabled.
++    """
+     host = _normalise_target(target)
+     endpoint = parse_proxy(proxy) if proxy else None
+     if not host or (proxy and not endpoint):
+         return {"ok": False, "target": target, "http_status": None, "error": "invalid_target_or_proxy"}
++    if cancel_event is not None and cancel_event.is_set():
++        return {"ok": False, "cancelled": True, "target": host, "http_status": None, "error": "cancelled"}
+ 
+     command = [
+-        "curl", "-q", "--silent", "--show-error", "--head", "--location",
+-        "--max-redirs", "5", "--proto", "=https", "--proto-redir", "=https",
+-        "--output", os.devnull, "--write-out", "%{http_code}",
+-        "--connect-timeout", "3", "--max-time", str(TARGET_TIMEOUT),
++        "curl", "-q", "--silent", "--show-error", "--head",
++        "--proto", "=https", "--output", os.devnull,
++        "--write-out", "%{http_code}\\t%{ssl_verify_result}\\t%{time_appconnect}\\t%{remote_ip}",
++        "--connect-timeout", "4", "--max-time", str(TARGET_TIMEOUT),
+     ]
+     if endpoint:
+         command.extend(["--socks5-hostname", endpoint])
+     command.append(f"https://{host}/")
+ 
++    process = None
++    deadline = time.monotonic() + TARGET_TIMEOUT + 2
+     try:
+-        result = subprocess.run(
+-            command, capture_output=True, text=True, timeout=TARGET_TIMEOUT + 2,
+-            check=False, env=_clean_proxy_env(),
++        process = subprocess.Popen(
++            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++            text=True, env=_clean_proxy_env(),
+         )
+-        raw_code = result.stdout.strip()[-3:]
+-        code = int(raw_code) if raw_code.isdigit() else None
+-        connected = result.returncode == 0 and code is not None and 100 <= code <= 599
+-        error = "" if connected else (result.stderr.strip()[:180] or f"curl_exit_{result.returncode}")
++        while True:
++            if cancel_event is not None and cancel_event.is_set():
++                _stop_process(process)
++                return {"ok": False, "cancelled": True, "target": host, "http_status": None, "error": "cancelled"}
++            remaining = deadline - time.monotonic()
++            if remaining <= 0:
++                _stop_process(process)
++                return {"ok": False, "target": host, "http_status": None, "error": "probe_timeout"}
++            try:
++                stdout, stderr = process.communicate(timeout=min(0.15, remaining))
++                break
++            except subprocess.TimeoutExpired:
++                continue
++
++        parts = (stdout or "").strip().split("\t")
++        parts += [""] * (4 - len(parts))
++        code = int(parts[0]) if parts[0].isdigit() else None
++        ssl_verify = int(parts[1]) if parts[1].isdigit() else None
++        try:
++            appconnect = float(parts[2]) if parts[2] else 0.0
++        except ValueError:
++            appconnect = 0.0
++        connected = (
++            process.returncode == 0
++            and code is not None and 100 <= code <= 599
++            and ssl_verify == 0 and appconnect > 0
++        )
++        error = "" if connected else ((stderr or "").strip()[:180] or f"curl_exit_{process.returncode}")
+         return {
+             "ok": connected,
+             "target": host,
+             "http_status": code,
++            "ssl_verify_result": ssl_verify,
++            "remote_ip": parts[3] or None,
+             "error": error,
+-            "curl_exit": result.returncode,
++            "curl_exit": process.returncode,
+         }
+     except (OSError, subprocess.SubprocessError) as exc:
+-        return {
+-            "ok": False, "target": host, "http_status": None,
+-            "error": type(exc).__name__,
+-        }
++        if process is not None:
++            _stop_process(process)
++        return {"ok": False, "target": host, "http_status": None, "error": type(exc).__name__}
+ 
+ 
+-def probe_target(proxy: str, target: str) -> dict:
++def probe_target(proxy: str, target: str, cancel_event: Event | None = None) -> dict:
+     """Probe one SOCKS5 proxy against one configured destination, using remote DNS."""
+-    return _curl_target(proxy, target)
++    return _curl_target(proxy, target, cancel_event)
+ 
+ 
+ def probe(proxy: str) -> bool:
+@@ -373,40 +449,80 @@
+     return bool(probe_target(proxy, DEFAULT_TEST_TARGETS[0])["ok"])
+ 
+ 
+-def _active_targets(state: dict, targets: list[str]) -> tuple[list[str], str]:
+-    baseline = state.get("direct_baseline")
+-    if isinstance(baseline, dict) and isinstance(baseline.get("results"), list):
+-        blocked = [
+-            item.get("target") for item in baseline["results"]
+-            if isinstance(item, dict) and not item.get("reachable")
+-            and item.get("target") in targets
+-        ]
+-        if blocked:
+-            return blocked, "direct_unreachable"
+-        return [], "baseline_found_no_unreachable_targets"
+-    return targets, "baseline_not_run"
++def _record_target_test(data_dir: Path, result: dict) -> None:
++    with _LOCK:
++        state = _load(data_dir)
++        state["last_target_test"] = result
++        history = state.get("target_history", [])
++        if not isinstance(history, list):
++            history = []
++        history.append(result)
++        state["target_history"] = history[-TARGET_HISTORY_LIMIT:]
++        _save(data_dir, state)
+ 
+ 
+-def _reserve_target(data_dir: Path) -> tuple[str | None, str]:
++def _mark_candidate_started(data_dir: Path, batch_id: str, proxy: str, targets: list[str]) -> str | None:
++    """Atomically reserve a unique target and persist that this proxy really started."""
+     with _LOCK:
+         state = _load(data_dir)
+-        targets = load_targets(data_dir)
+-        active, mode = _active_targets(state, targets)
+-        if not active:
+-            return None, mode
++        batch = state.get("active_batch")
++        if not isinstance(batch, dict) or batch.get("id") != batch_id or batch.get("status") != "running":
++            return None
++        endpoint = parse_proxy(proxy)
++        if not endpoint:
++            return None
++        tested = _tested_from_state(state)
++        if endpoint in tested:
++            return None
+         cursor = int(state.get("target_cursor", 0) or 0)
+-        target = active[cursor % len(active)]
++        if not targets:
++            return None
++        target = targets[cursor % len(targets)]
+         state["target_cursor"] = cursor + 1
+-        state["last_target_assignment"] = {
+-            "target": target, "mode": mode, "assigned_at": time.time(),
+-        }
++        raw_tested = state.get("tested_proxies", [])
++        if not isinstance(raw_tested, list):
++            raw_tested = []
++        if endpoint not in raw_tested:
++            raw_tested.append(endpoint)
++        state["tested_proxies"] = raw_tested[-MAX_ENTRIES:]
++        batch["started_count"] = int(batch.get("started_count", 0)) + 1
++        batch["last_started_proxy"] = endpoint
++        batch["last_started_target"] = target
+         _save(data_dir, state)
+-        return target, mode
++        return target
+ 
+ 
+-def _record_target_test(data_dir: Path, result: dict) -> None:
++def _record_batch_result(data_dir: Path, batch_id: str, result: dict, *, cancelled: bool = False) -> None:
+     with _LOCK:
+         state = _load(data_dir)
++        batch = state.get("active_batch")
++        if isinstance(batch, dict) and batch.get("id") == batch_id:
++            if cancelled:
++                batch["cancelled_running_count"] = int(batch.get("cancelled_running_count", 0)) + 1
++            else:
++                batch["completed_count"] = int(batch.get("completed_count", 0)) + 1
++        if not cancelled:
++            state["last_target_test"] = result
++            history = state.get("target_history", [])
++            if not isinstance(history, list):
++                history = []
++            history.append(result)
++            state["target_history"] = history[-TARGET_HISTORY_LIMIT:]
++        _save(data_dir, state)
++
++
++def _record_nonwinning_success(data_dir: Path, batch_id: str, result: dict) -> None:
++    """Remember a near-simultaneous success without replacing the first winner."""
++    endpoint = parse_proxy(result.get("proxy", ""))
++    with _LOCK:
++        state = _load(data_dir)
++        if endpoint:
++            state.setdefault("health", {})[endpoint] = {
++                "ok": True, "checked": time.time(), "until": 0, "reason": "parallel_probe_ok"
++            }
++        batch = state.get("active_batch")
++        if isinstance(batch, dict) and batch.get("id") == batch_id:
++            batch["completed_count"] = int(batch.get("completed_count", 0)) + 1
+         state["last_target_test"] = result
+         history = state.get("target_history", [])
+         if not isinstance(history, list):
+@@ -416,190 +532,195 @@
+         _save(data_dir, state)
+ 
+ 
+-def test_candidate(data_dir: Path, proxy: str, *, force: bool = False) -> dict:
+-    """Test one candidate against one rotating destination; reuse fresh verified results."""
+-    endpoint = parse_proxy(proxy)
++def _claim_winner(data_dir: Path, batch_id: str, result: dict) -> bool:
++    """Atomically select the first worker that obtained a verified HTTP response."""
++    endpoint = parse_proxy(result.get("proxy", ""))
+     if not endpoint:
+-        return {"ok": False, "proxy": proxy, "error": "invalid_proxy"}
+-
+-    with _SELECTION_LOCK:
++        return False
++    with _LOCK:
++        state = _load(data_dir)
++        batch = state.get("active_batch")
++        if not isinstance(batch, dict) or batch.get("id") != batch_id or batch.get("winner_proxy"):
++            return False
+         now = time.time()
+-        if not force:
+-            state = _load(data_dir)
+-            health = state.get("health", {}).get(endpoint, {})
+-            checked = float(health.get("checked", 0) or 0) if isinstance(health, dict) else 0
+-            if isinstance(health, dict) and health.get("ok") is True and now - checked <= VERIFIED_TTL:
+-                last = state.get("last_target_test", {})
+-                last_for_proxy = last if isinstance(last, dict) and last.get("proxy") == endpoint else {}
+-                return {
+-                    "ok": True, "reused": True, "proxy": endpoint,
+-                    "target": last_for_proxy.get("target"),
+-                    "http_status": last_for_proxy.get("http_status"),
+-                    "message": "Reusing a recently verified SOCKS5 connection.",
+-                }
+-
+-        target, mode = _reserve_target(data_dir)
+-        if not target:
+-            return {"ok": False, "proxy": endpoint, "error": "no_test_targets"}
+-
+-        result = probe_target(endpoint, target)
+-        result.update({
+-            "proxy": endpoint,
+-            "tested_at": time.time(),
+-            "target_mode": mode,
+-            "reused": False,
+-        })
+-        if result["ok"]:
+-            succeeded(data_dir, endpoint)
+-            result["message"] = (
+-                f"TCP/TLS reached {target}; destination returned HTTP {result['http_status']}."
+-            )
+-        else:
+-            failed(data_dir, endpoint, "target_probe_failed")
+-            result["message"] = f"Could not complete HTTPS to {target}: {result.get('error') or 'no response'}."
+-        _record_target_test(data_dir, result)
+-        return result
++        state.setdefault("health", {})[endpoint] = {"ok": True, "checked": now, "until": 0}
++        state["last_successful"] = endpoint
++        state["last_successful_at"] = now
++        state["manual_selected"] = endpoint
++        batch["winner_proxy"] = endpoint
++        batch["winner_target"] = result.get("target")
++        batch["winner_http_status"] = result.get("http_status")
++        batch["status"] = "winner_found"
++        batch["completed_count"] = int(batch.get("completed_count", 0)) + 1
++        state["last_target_test"] = result
++        history = state.get("target_history", [])
++        if not isinstance(history, list):
++            history = []
++        history.append(result)
++        state["target_history"] = history[-TARGET_HISTORY_LIMIT:]
++        _save(data_dir, state)
++        return True
+ 
+ 
+-def _probe_direct(target: str) -> dict:
+-    result = _curl_target(None, target)
+-    return {
+-        "target": result["target"],
+-        "reachable": bool(result["ok"]),
+-        "http_status": result["http_status"],
+-        "error": result["error"],
+-    }
++def _finish_batch(data_dir: Path, batch_id: str, winner: dict | None) -> dict:
++    with _LOCK:
++        state = _load(data_dir)
++        batch = state.get("active_batch")
++        if not isinstance(batch, dict) or batch.get("id") != batch_id:
++            return _status_from_state(state, data_dir=data_dir)
++        batch = dict(batch)
++        batch["finished_at"] = time.time()
++        batch["status"] = "selected" if winner else "exhausted"
++        batch["not_started_count"] = max(0, int(batch.get("candidate_count", 0)) - int(batch.get("started_count", 0)))
++        batch["duration_s"] = round(batch["finished_at"] - float(batch.get("started_at", batch["finished_at"])), 2)
++        state["last_batch"] = batch
++        state.pop("active_batch", None)
++        _save(data_dir, state)
++        return _status_from_state(state, data_dir=data_dir)
+ 
+ 
+-def check_direct_baseline(data_dir: Path) -> dict:
+-    """Check each configured domain once directly; no proxy and no Instagram calls."""
+-    with _SELECTION_LOCK:
+-        targets = load_targets(data_dir)
+-        with ThreadPoolExecutor(max_workers=3) as executor:
+-            results = list(executor.map(_probe_direct, targets))
+-        reachable = sum(1 for item in results if item["reachable"])
+-        baseline = {
+-            "checked_at": time.time(),
+-            "total": len(results),
+-            "reachable_count": reachable,
+-            "unreachable_count": len(results) - reachable,
+-            "results": results,
+-        }
+-        with _LOCK:
+-            state = _load(data_dir)
+-            state["direct_baseline"] = baseline
+-            state["target_cursor"] = 0
+-            _save(data_dir, state)
+-            current = _status_from_state(state, data_dir=data_dir)
+-        return {
+-            "ok": True,
+-            "message": (
+-                f"Direct baseline completed: {baseline['unreachable_count']} of {len(results)} "
+-                "destinations did not return an HTTPS response."
+-            ),
+-            "baseline": baseline,
+-            "status": current,
++def selected_proxy(data_dir: Path) -> str | None:
++    """Return the explicitly selected or most recently verified endpoint, if present."""
++    with _LOCK:
++        state = _load(data_dir)
++        sources = {
++            endpoint for item in state.get("sources", [])
++            if isinstance(item, str) and (endpoint := parse_proxy(item))
+         }
++        manual = parse_proxy(state.get("manual_selected", "")) if state.get("manual_selected") else None
++        last = parse_proxy(state.get("last_successful", "")) if state.get("last_successful") else None
++        candidate = manual or last
++        if candidate and candidate in sources:
++            return candidate
++        return None
++
++
++def _test_one_candidate(data_dir: Path, batch_id: str, proxy: str, targets: list[str], cancel_event: Event, winner_lock: Lock) -> dict:
++    if cancel_event.is_set():
++        return {"ok": False, "cancelled": True, "proxy": proxy, "error": "cancelled_before_start"}
++    target = _mark_candidate_started(data_dir, batch_id, proxy, targets)
++    if not target:
++        return {"ok": False, "cancelled": True, "proxy": proxy, "error": "not_started"}
++    try:
++        result = probe_target(proxy, target, cancel_event=cancel_event)
++    except Exception as exc:
++        result = {"ok": False, "target": target, "http_status": None, "error": type(exc).__name__}
++    result.update({"proxy": proxy, "tested_at": time.time(), "reused": False})
++    if result.get("cancelled"):
++        _record_batch_result(data_dir, batch_id, result, cancelled=True)
++        return result
++    if result.get("ok"):
++        with winner_lock:
++            won = _claim_winner(data_dir, batch_id, result)
++            if won:
++                cancel_event.set()
++                result["winner"] = True
++                return result
++        _record_nonwinning_success(data_dir, batch_id, result)
++        result["winner"] = False
++        return result
++    failed(data_dir, proxy, "target_probe_failed")
++    _record_batch_result(data_dir, batch_id, result)
++    return result
+ 
+ 
+ def select_next(data_dir: Path) -> dict:
+-    """Probe exactly one next eligible SOCKS5 candidate against one rotating destination."""
++    """Test up to 20 never-tested SOCKS5 candidates with four workers; first HTTP response wins."""
+     with _SELECTION_LOCK:
+         with _LOCK:
+             now = time.time()
+             state = _load(data_dir)
+             _refresh_state(state, now, force=False)
+-            fetched = float(state.get("fetched_at", 0) or 0)
+-            if now - fetched >= STALE_TTL:
++            if now - float(state.get("fetched_at", 0) or 0) >= STALE_TTL:
+                 state["sources"] = []
+-            configured_targets = load_targets(data_dir)
+-            active_targets, target_mode = _active_targets(state, configured_targets)
+-            if target_mode == "baseline_not_run":
+-                return {
+-                    "ok": False,
+-                    "message": "Run Check direct network first. No proxy was tested.",
+-                    "status": _status_from_state(state, now, data_dir),
+-                }
+-            if not active_targets:
+-                return {
+-                    "ok": False,
+-                    "message": "The direct baseline found no unreachable configured destinations. No proxy was tested.",
+-                    "status": _status_from_state(state, now, data_dir),
+-                }
+             sources = list(dict.fromkeys(
+-                proxy for item in state.get("sources", [])
+-                if isinstance(item, str) and (proxy := parse_proxy(item))
++                endpoint for item in state.get("sources", [])
++                if isinstance(item, str) and (endpoint := parse_proxy(item))
+             ))
+-            health = state.get("health", {})
+-            health = health if isinstance(health, dict) else {}
+-            eligible = {
+-                proxy for proxy in sources
+-                if now >= float(health.get(proxy, {}).get("until", 0) or 0)
+-            }
+-            cursor_value = (
+-                state.get("manual_cursor")
+-                or state.get("manual_selected")
+-                or state.get("last_successful")
+-                or ""
+-            )
+-            cursor = parse_proxy(cursor_value) if cursor_value else None
++            tested = _tested_from_state(state)
++            untested = [endpoint for endpoint in sources if endpoint not in tested]
++            targets = load_targets(data_dir)
+             if not sources:
+                 _save(data_dir, state)
+-                return {
+-                    "ok": False,
+-                    "message": "No SOCKS5 candidates are available. Refresh the proxy list first.",
+-                    "status": _status_from_state(state, now, data_dir),
+-                }
+-            start = (sources.index(cursor) + 1) % len(sources) if cursor in sources else 0
+-            candidate = None
+-            for offset in range(len(sources)):
+-                item = sources[(start + offset) % len(sources)]
+-                if item in eligible and item != cursor:
+-                    candidate = item
+-                    break
+-            if candidate is None:
++                return {"ok": False, "message": "No SOCKS5 candidates are available. Refresh the proxy list first.", "status": _status_from_state(state, now, data_dir)}
++            if not untested:
+                 _save(data_dir, state)
+-                return {
+-                    "ok": False,
+-                    "message": "No other eligible proxy is available right now. No proxy was tested.",
+-                    "status": _status_from_state(state, now, data_dir),
+-                }
+-            state["manual_cursor"] = candidate
++                return {"ok": False, "message": "All currently loaded SOCKS5 candidates have already been tested. Refresh the list to receive new candidates.", "status": _status_from_state(state, now, data_dir)}
++            if not targets:
++                return {"ok": False, "message": "No valid HTTPS test destinations are configured in test_targets.txt.", "status": _status_from_state(state, now, data_dir)}
++
++            # Keep one unique destination per candidate even if the editable list is shortened.
++            batch_candidates = untested[:min(MAX_BATCH_CANDIDATES, len(targets))]
++            batch_id = uuid.uuid4().hex
++            state.pop("direct_baseline", None)
++            state["active_batch"] = {
++                "id": batch_id,
++                "status": "running",
++                "worker_count": min(PROBE_WORKERS, len(batch_candidates)),
++                "candidate_count": len(batch_candidates),
++                "started_count": 0,
++                "completed_count": 0,
++                "cancelled_running_count": 0,
++                "started_at": now,
++                "winner_proxy": None,
++                "winner_target": None,
++            }
+             _save(data_dir, state)
+ 
+-        # Exactly one candidate and one target are tested per click.
+-        result = test_candidate(data_dir, candidate, force=True)
+-        if result["ok"]:
+-            with _LOCK:
+-                state = _load(data_dir)
+-                state["manual_selected"] = candidate
+-                state["manual_cursor"] = candidate
+-                _save(data_dir, state)
+-            http_status = result.get("http_status")
+-            status_note = f"HTTP {http_status}" if http_status is not None else "HTTP response received"
++        cancel_event = Event()
++        winner_lock = Lock()
++        winner: dict | None = None
++        executor = ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(batch_candidates)))
++        futures = [
++            executor.submit(_test_one_candidate, data_dir, batch_id, proxy, targets, cancel_event, winner_lock)
++            for proxy in batch_candidates
++        ]
++        try:
++            for future in as_completed(futures):
++                try:
++                    result = future.result()
++                except Exception as exc:
++                    LOG.warning("Proxy batch worker failed: %s", type(exc).__name__)
++                    continue
++                if result.get("winner"):
++                    winner = result
++                    cancel_event.set()
++                    break
++        finally:
++            if winner:
++                cancel_event.set()
++            for future in futures:
++                if not future.done():
++                    future.cancel()
++            executor.shutdown(wait=True, cancel_futures=True)
++
++        current_status = _finish_batch(data_dir, batch_id, winner)
++        batch = current_status.get("last_batch") or {}
++        if winner:
++            http_status = winner.get("http_status")
+             return {
+                 "ok": True,
+                 "message": (
+-                    f"Selected {candidate}. HTTPS connection to {result.get('target')} succeeded "
+-                    f"({status_note}); the same proxy will be preferred for the next download."
++                    f"Selected {winner['proxy']} via {winner.get('target')} (HTTP {http_status}). "
++                    f"Stopped the remaining probes; {batch.get('not_started_count', 0)} queued candidates were not tested. "
++                    "This exact SOCKS5 proxy will be used for the Instagram download."
+                 ),
+-                "proxy": candidate,
+-                "test": result,
+-                "status": status(data_dir),
++                "proxy": winner["proxy"],
++                "test": winner,
++                "batch": batch,
++                "status": current_status,
+             }
+-
+         return {
+             "ok": False,
+             "message": (
+-                f"Candidate {candidate} failed against {result.get('target')}. "
+-                "No other proxy was tested; click Next Proxy to test exactly one more candidate."
++                f"No candidate in this batch returned a verified HTTPS response. "
++                f"Started {batch.get('started_count', 0)} of {batch.get('candidate_count', 0)} candidates. "
++                "Click Next Proxy to test the next untested batch."
+             ),
+-            "tested_proxy": candidate,
+-            "test": result,
+-            "status": status(data_dir),
++            "batch": batch,
++            "status": current_status,
+         }
+ 
+-
+ def failed(data_dir: Path, proxy: str, reason: str = "network_failure") -> None:
+     endpoint = parse_proxy(proxy)
+     if not endpoint:
+@@ -631,7 +752,7 @@
+ 
+ 
+ def retryable(raw: str, code: str) -> bool:
+-    """Only transport failures may advance; HTTP/TLS access denials stop."""
++    """Identify transport failures for health marking; this helper never rotates proxies."""
+     if code in {
+         "rate_limited", "http_forbidden", "http_not_found", "authentication_required",
+         "login_required", "private_account", "access_restricted", "not_public", "not_found",
+@@ -660,7 +781,7 @@
+     logging.basicConfig(level=logging.INFO)
+     result = refresh(load_settings().data_dir, force=False)
+     print(f"SOCKS5 candidates available: {result['candidate_count']}")
+-    print("No proxy health scan was run; candidates are tested one-at-a-time during a download.")
++    print("No bulk scan was run; Next Proxy tests up to 20 untested candidates with four workers.")
+     if not result["candidate_count"]:
+         raise SystemExit(1)
+ 
+--- V1/app/src/reel_mcp/providers/instagram_public.py
++++ V2/app/src/reel_mcp/providers/instagram_public.py
+@@ -106,82 +106,61 @@
+ 
+         use_pool = proxy_pool.enabled()
+         selected_proxy: str | None = None
+-        last_transport_error: ReelError | None = None
+ 
+         if use_pool:
+-            attempted = 0
+-            completed = False
+-            for proxy in proxy_pool.iter_candidates(settings.data_dir):
+-                if attempted >= proxy_pool.MAX_CANDIDATE_ATTEMPTS:
+-                    break
+-                attempted += 1
+-
+-                # Sequential lazy selection: test one candidate against one rotating
+-                # non-Instagram destination. A recently verified candidate is reused
+-                # without an extra probe. The same endpoint is then used immediately.
+-                probe_result = proxy_pool.test_candidate(settings.data_dir, proxy)
+-                if not probe_result["ok"]:
+-                    proxy_pool.LOG.info(
+-                        "SOCKS5 candidate %d failed target probe (%s): %s",
+-                        attempted, probe_result.get("target"), probe_result.get("error"),
++            # Use the exact proxy already selected in the Web UI. If none exists,
++            # run the same four-worker/20-candidate selector once, then use its winner.
++            selected_proxy = proxy_pool.selected_proxy(settings.data_dir)
++            if not selected_proxy:
++                selection = proxy_pool.select_next(settings.data_dir)
++                selected_proxy = selection.get("proxy")
++                if not selected_proxy:
++                    raise ReelError(
++                        "network_error",
++                        selection.get("message", "No SOCKS5 proxy completed a verified HTTPS probe."),
++                        UPLOAD_HINT,
+                     )
+-                    continue
+-
+-                options = _ydl_options(settings, out_dir)
+-                options.update(
+-                    proxy=proxy_pool.proxy_url(proxy),
+-                    socket_timeout=12,
+-                    retries=0,
+-                    extractor_retries=0,
+-                    fragment_retries=0,
+-                    file_access_retries=0,
+-                    nocheckcertificate=False,
+-                )
+-                out_dir.mkdir(parents=True, exist_ok=True)
+-                try:
+-                    # No other proxy is tested between a successful probe and
+-                    # this request. The same SOCKS5/TCP proxy handles metadata
+-                    # retrieval and the complete media download.
+-                    with yt_dlp.YoutubeDL(options) as ydl:
+-                        info = ydl.extract_info(ref.url, download=False)
+-                        if info.get("_type") == "playlist":
+-                            info = next((e for e in info.get("entries") or [] if e and e.get("formats")), None)
+-                            if info is None:
+-                                raise ReelError("no_video", "This post has no video (photo or carousel of images).")
+-                        if not info.get("formats") and not info.get("url"):
+-                            raise ReelError("no_video", "This post has no downloadable video.", UPLOAD_HINT)
+-                        duration = info.get("duration") or 0
+-                        if duration > settings.max_duration_s:
+-                            raise ReelError("too_long", f"Video is {duration:.0f}s; the limit is "
+-                                            f"{settings.max_duration_s}s (REEL_MAX_DURATION_S).")
+-                        info = ydl.process_ie_result(info, download=True)
+-                    selected_proxy = proxy
+-                    completed = True
+-                    break
+-                except ReelError:
+-                    _discard(out_dir)
+-                    raise
+-                except Exception as exc:
+-                    _discard(out_dir)
+-                    raw = _clean(str(exc))
+-                    error = classify_fetch_failure(raw)
+-                    # HTTP 429/403/404, login walls and other service responses
+-                    # stop immediately. Only transport failures can advance.
+-                    if not proxy_pool.retryable(raw, error.code):
+-                        raise error from None
+-                    proxy_pool.failed(settings.data_dir, proxy, "download_transport_failure")
+-                    last_transport_error = error
+-                    proxy_pool.LOG.info("SOCKS5 candidate %d failed at transport level; trying next candidate", attempted)
+ 
+-            if not completed:
+-                if last_transport_error is not None:
+-                    raise last_transport_error
+-                raise ReelError(
+-                    "network_error",
+-                    f"No SOCKS5 proxy completed a connection after {attempted} sequential candidate attempt(s). "
+-                    "Direct fallback is disabled.",
+-                    UPLOAD_HINT,
+-                )
++            options = _ydl_options(settings, out_dir)
++            options.update(
++                proxy=proxy_pool.proxy_url(selected_proxy),
++                socket_timeout=12,
++                retries=0,
++                extractor_retries=0,
++                fragment_retries=0,
++                file_access_retries=0,
++                nocheckcertificate=False,
++            )
++            out_dir.mkdir(parents=True, exist_ok=True)
++            try:
++                # No proxy rotation occurs inside the Instagram request. The
++                # selected endpoint handles metadata and the complete download.
++                with yt_dlp.YoutubeDL(options) as ydl:
++                    info = ydl.extract_info(ref.url, download=False)
++                    if info.get("_type") == "playlist":
++                        info = next((e for e in info.get("entries") or [] if e and e.get("formats")), None)
++                        if info is None:
++                            raise ReelError("no_video", "This post has no video (photo or carousel of images).")
++                    if not info.get("formats") and not info.get("url"):
++                        raise ReelError("no_video", "This post has no downloadable video.", UPLOAD_HINT)
++                    duration = info.get("duration") or 0
++                    if duration > settings.max_duration_s:
++                        raise ReelError("too_long", f"Video is {duration:.0f}s; the limit is "
++                                        f"{settings.max_duration_s}s (REEL_MAX_DURATION_S).")
++                    info = ydl.process_ie_result(info, download=True)
++            except ReelError:
++                _discard(out_dir)
++                raise
++            except Exception as exc:
++                _discard(out_dir)
++                raw = _clean(str(exc))
++                error = classify_fetch_failure(raw)
++                # 429 and service denials never invalidate or rotate the proxy.
++                # Transport failures mark it unhealthy, but the next proxy is
++                # selected only after an explicit Next Proxy action.
++                if proxy_pool.retryable(raw, error.code):
++                    proxy_pool.failed(settings.data_dir, selected_proxy, "download_transport_failure")
++                raise error from None
+         else:
+             out_dir.mkdir(parents=True, exist_ok=True)
+             try:
+--- V1/webui/app.py
++++ V2/webui/app.py
+@@ -142,7 +142,7 @@
+     html = (UI / 'index.html').read_text(encoding='utf-8')
+     proxy_controls = r"""
+ <style>
+-#reel-proxy-panel{position:fixed;right:16px;bottom:16px;z-index:99999;width:min(350px,calc(100vw - 32px));box-sizing:border-box;background:#111827;color:#f9fafb;border:1px solid #374151;border-radius:14px;padding:14px;box-shadow:0 12px 40px rgba(0,0,0,.32);font:13px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
++#reel-proxy-panel{position:fixed;right:16px;bottom:16px;z-index:99999;width:min(360px,calc(100vw - 32px));box-sizing:border-box;background:#111827;color:#f9fafb;border:1px solid #374151;border-radius:14px;padding:14px;box-shadow:0 12px 40px rgba(0,0,0,.32);font:13px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+ #reel-proxy-panel *{box-sizing:border-box}
+ #reel-proxy-panel .rp-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;font-weight:700;font-size:14px}
+ #reel-proxy-panel .rp-pill{font-size:11px;color:#a7f3d0;background:#064e3b;padding:3px 7px;border-radius:999px}
+@@ -151,7 +151,6 @@
+ #reel-proxy-panel .rp-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+ #reel-proxy-panel button{border:0;border-radius:9px;padding:9px 8px;font-weight:650;font-size:12px;cursor:pointer;background:#2563eb;color:#fff}
+ #reel-proxy-panel button.secondary{background:#374151}
+-#reel-proxy-panel button.wide{grid-column:1/-1;background:#475569}
+ #reel-proxy-panel button:disabled{opacity:.55;cursor:wait}
+ #reel-proxy-panel .rp-message{margin-top:9px;color:#cbd5e1;font-size:11px;min-height:16px;overflow-wrap:anywhere}
+ @media(max-width:520px){#reel-proxy-panel{right:10px;bottom:10px;width:calc(100vw - 20px)}}
+@@ -159,17 +158,16 @@
+ <aside id="reel-proxy-panel" aria-live="polite">
+   <div class="rp-head"><span>SOCKS5 Proxy Manager</span><span class="rp-pill" id="rp-protocol">SOCKS5/TCP</span></div>
+   <div class="rp-line"><span>Received candidates</span><strong id="rp-count">Loading…</strong></div>
+-  <div class="rp-line"><span>Verified / failed / untested</span><strong id="rp-health">—</strong></div>
++  <div class="rp-line"><span>Tested / verified / failed / untested</span><strong id="rp-health">—</strong></div>
+   <div class="rp-line"><span>Current proxy</span><strong id="rp-current">Not selected</strong></div>
+   <div class="rp-line"><span>Selection</span><strong id="rp-mode">unselected</strong></div>
+-  <div class="rp-line"><span>Direct unreachable</span><strong id="rp-baseline-count">Not checked</strong></div>
++  <div class="rp-line"><span>Batch progress</span><strong id="rp-batch">—</strong></div>
+   <div class="rp-line"><span>Last target test</span><strong id="rp-target">—</strong></div>
+   <div class="rp-actions">
+     <button type="button" id="rp-refresh">Refresh list</button>
+     <button type="button" class="secondary" id="rp-next">Next proxy</button>
+-    <button type="button" class="wide" id="rp-baseline">Check direct network</button>
+   </div>
+-  <div class="rp-message" id="rp-message">Each Next Proxy click tests one SOCKS5 candidate against one rotating destination. Instagram is never contacted by proxy tests.</div>
++  <div class="rp-message" id="rp-message">Next Proxy tests up to 20 never-tested SOCKS5 candidates with 4 workers. The first verified HTTPS response wins; Instagram is not contacted during proxy tests.</div>
+ </aside>
+ <script>
+ (function(){
+@@ -177,19 +175,19 @@
+   if(!panel || panel.dataset.bound==='1') return;
+   panel.dataset.bound='1';
+   const $=id=>document.getElementById(id);
+-  const refreshButton=$('rp-refresh'), nextButton=$('rp-next'), baselineButton=$('rp-baseline'), message=$('rp-message');
+-  let busy=false;
++  const refreshButton=$('rp-refresh'), nextButton=$('rp-next'), message=$('rp-message');
++  let busy=false, pollHandle=null;
+   async function getStatus(){
+     const response=await fetch('/api/proxies',{headers:{'Accept':'application/json'}});
+     const data=await response.json();
+     if(!response.ok) throw new Error(data.error||'Could not read proxy status');
+     $('rp-count').textContent=String(data.candidate_count ?? 0);
+-    $('rp-health').textContent=(data.verified_count??0)+' / '+(data.failed_count??0)+' / '+(data.untested_count??0);
++    $('rp-health').textContent=(data.tested_count??0)+' / '+(data.verified_count??0)+' / '+(data.failed_count??0)+' / '+(data.untested_count??0);
+     $('rp-current').textContent=data.current_proxy||'Not selected';
+     $('rp-mode').textContent=data.selection_mode||'unselected';
+     $('rp-protocol').textContent=data.protocol||'SOCKS5/TCP';
+-    const baseline=data.direct_baseline;
+-    $('rp-baseline-count').textContent=baseline ? (baseline.unreachable_count+'/'+baseline.total) : 'Not checked';
++    const batch=data.active_batch||data.last_batch;
++    $('rp-batch').textContent=batch ? (batch.started_count+'/'+batch.candidate_count+' · '+(batch.status||'—')) : '—';
+     const last=data.last_target_test;
+     $('rp-target').textContent=last ? (last.target+' · '+(last.http_status??'no HTTP')) : '—';
+     return data;
+@@ -200,31 +198,28 @@
+     if(!response.ok) throw new Error(data.error||data.message||('Request failed: '+response.status));
+     return data;
+   }
+-  function setBusy(value){busy=value;refreshButton.disabled=value;nextButton.disabled=value;baselineButton.disabled=value;}
++  function setBusy(value){busy=value;refreshButton.disabled=value;nextButton.disabled=value;}
+   async function refreshList(){
+     if(busy)return;
+-    setBusy(true);message.textContent='Refreshing GitHub SOCKS5 lists only; no proxy or Instagram request is sent…';
++    setBusy(true);message.textContent='Refreshing GitHub SOCKS5 lists. No proxy tests or Instagram requests are sent…';
+     try{const data=await post('/api/proxies/refresh');await getStatus();message.textContent=data.message||'Proxy list refreshed.';}
+     catch(error){message.textContent=error.message||'Refresh failed.';}
+     finally{setBusy(false);}
+   }
+   async function nextProxy(){
+     if(busy)return;
+-    setBusy(true);message.textContent='Testing exactly one SOCKS5 candidate against the next configured destination…';
+-    try{const data=await post('/api/proxies/next');await getStatus();message.textContent=data.message||'Proxy selection updated.';}
+-    catch(error){message.textContent=error.message||'Proxy selection failed.';}
+-    finally{setBusy(false);}
+-  }
+-  async function checkDirect(){
+-    if(busy)return;
+-    setBusy(true);message.textContent='Checking each configured destination directly (up to 20 lightweight HTTPS HEAD requests); no proxy and no Instagram…';
+-    try{const data=await post('/api/proxies/baseline');await getStatus();const blocked=(data.baseline?.results||[]).filter(x=>!x.reachable).map(x=>x.target);message.textContent=(data.message||'Direct baseline completed.')+(blocked.length?' Targets: '+blocked.join(', '):' No directly unreachable targets were found.')+' Targets file: '+(data.status?.targets_file||'—');}
+-    catch(error){message.textContent=error.message||'Direct baseline failed.';}
+-    finally{setBusy(false);}
++    setBusy(true);
++    message.textContent='Taking up to 20 never-tested proxies. Four workers are probing different HTTPS destinations; the first verified response wins…';
++    pollHandle=window.setInterval(()=>getStatus().catch(()=>{}),700);
++    try{
++      const data=await post('/api/proxies/next');
++      await getStatus();
++      message.textContent=data.message||'Proxy selection finished.';
++    }catch(error){message.textContent=error.message||'Proxy selection failed.';}
++    finally{if(pollHandle!==null)window.clearInterval(pollHandle);pollHandle=null;setBusy(false);}
+   }
+   refreshButton.addEventListener('click',refreshList);
+   nextButton.addEventListener('click',nextProxy);
+-  baselineButton.addEventListener('click',checkDirect);
+   getStatus().catch(error=>{message.textContent=error.message||'Proxy status unavailable.';});
+   window.setInterval(()=>{if(!busy)getStatus().catch(()=>{});},10000);
+ })();
+@@ -251,14 +246,8 @@
+     return respond(result)
+ 
+ 
+-async def proxy_baseline(request):
+-    # One direct HTTPS HEAD per configured target; never uses a proxy or contacts Instagram.
+-    result = await asyncio.to_thread(proxy_pool.check_direct_baseline, SETTINGS.data_dir)
+-    return respond(result)
+-
+-
+ async def proxy_next(request):
+-    # Probe exactly one candidate against one rotating destination; never contacts Instagram.
++    # Test up to 20 never-tested candidates with four workers; never contacts Instagram.
+     result = await asyncio.to_thread(proxy_pool.select_next, SETTINGS.data_dir)
+     return respond(result)
+ 
+@@ -329,7 +318,7 @@
+         return FileResponse(path,media_type='image/jpeg' if name.endswith('.jpg') else 'text/plain; charset=utf-8')
+     return FileResponse(path,filename=path.name)
+ 
+-app=Starlette(routes=[Route('/',home),Route('/api/status',status),Route('/api/proxies',proxy_status),Route('/api/proxies/refresh',proxy_refresh,methods=['POST']),Route('/api/proxies/next',proxy_next,methods=['POST']),Route('/api/proxies/baseline',proxy_baseline,methods=['POST']),Route('/api/history',history),Route('/api/jobs/{jid}',get_job),Route('/api/upload',upload,methods=['POST']),Route('/api/jobs',start,methods=['POST']),Route('/api/files/{jid}/{name:path}',download)])
++app=Starlette(routes=[Route('/',home),Route('/api/status',status),Route('/api/proxies',proxy_status),Route('/api/proxies/refresh',proxy_refresh,methods=['POST']),Route('/api/proxies/next',proxy_next,methods=['POST']),Route('/api/history',history),Route('/api/jobs/{jid}',get_job),Route('/api/upload',upload,methods=['POST']),Route('/api/jobs',start,methods=['POST']),Route('/api/files/{jid}/{name:path}',download)])
+ 
+ async def local_only(request,call_next):
+     if request.headers.get('host','') not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}'):
+--- V1/webui/index.html
++++ V2/webui/index.html
+@@ -1,6 +1,6 @@
+ <!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Instagram Reel Analyzer</title><style>
+ :root{color-scheme:dark;--bg:#0e1420;--card:#171f2d;--line:#303c50;--text:#edf1f9;--muted:#a8b4c6;--accent:#9d82ff;--green:#57d5ab}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.8 system-ui,Tahoma,sans-serif}main{max-width:1120px;margin:auto;padding:28px 20px 60px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}h1{font-size:clamp(22px,4vw,32px);line-height:1.2;margin:0}h2{font-size:18px;margin:0 0 14px}small,.muted{color:var(--muted)}.chip{border:1px solid var(--line);border-radius:99px;padding:4px 12px;color:var(--green);white-space:nowrap}section{border:1px solid var(--line);border-radius:16px;background:var(--card);padding:20px;margin-bottom:16px}.cols{display:grid;grid-template-columns: minmax(0,1.35fr) minmax(0,1fr);gap:16px}.cols section{min-width:0}label{display:block;color:var(--muted);margin:8px 0}input:not([type=checkbox]),select,textarea{width:100%;font:inherit;color:var(--text);border:1px solid var(--line);background:#101724;border-radius:8px;padding:10px}input[type=checkbox]{accent-color:var(--accent);width:17px;height:17px;vertical-align:middle}button,a.btn{font:inherit;font-weight:600;cursor:pointer;background:#252f42;border:1px solid #46536b;color:var(--text);padding:8px 14px;border-radius:9px;text-decoration:none;display:inline-block}button.primary{background:#a18aff;color:#121022;border:0;width:100%;padding:12px;margin-top:12px}button:disabled{opacity:.5;cursor:default}button:hover:not(:disabled),a.btn:hover{filter:brightness(1.15)}.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px}.checks label{margin:3px 0;color:var(--text)}.bar{height:9px;border-radius:999px;background:#303b50;overflow:hidden;margin:12px 0}.bar span{display:block;background:var(--green);height:100%;transition:width .3s;width:0}.bar span.running{background:var(--accent)}.actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px}.metric{border:1px solid var(--line);border-radius:10px;padding:9px;text-align:center}.metric strong{display:block;font-size:20px}textarea{height:340px;resize:vertical;direction:ltr;text-align:left;white-space:pre-wrap;font:13px/1.55 ui-monospace,monospace}.gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px}.gallery img{width:100%;max-height:230px;object-fit:contain;background:#0d121b;border-radius:6px}.gallery a{color:var(--muted);text-decoration:none;font-size:12px;text-align:center}.history{display:grid;gap:7px}.history button{width:100%;text-align:right;font-weight:400;overflow-wrap:anywhere}.error{color:#ff9b9b;white-space:pre-wrap;overflow-wrap:anywhere}.ok{color:var(--green)}[hidden]{display:none!important}.ltr{direction:ltr;text-align:left}.sub{font-size:13px;color:var(--muted);margin-top:8px}.mode{display:flex;gap:7px;margin-bottom:12px}.mode button[aria-pressed=true]{border-color:var(--accent);color:#cabdff}.row{display:flex;justify-content:space-between;gap:10px;align-items:center}@media(max-width:750px){.cols{grid-template-columns:1fr}header{align-items:flex-start}.grid{grid-template-columns:1fr}section{padding:15px}}
+-</style></head><body><main><header><div><h1 dir="ltr">Instagram Reel Analyzer</h1><div class="muted">استخراج شواهد صوتی و تصویری · پردازش محلی</div></div><span class="chip" id="health">در حال اتصال</span></header><div class="cols"><section><h2>تحلیل جدید</h2><div class="mode"><button id="linkMode" aria-pressed="true">لینک اینستاگرام</button><button id="fileMode" aria-pressed="false">فایل ویدئو</button></div><div id="linkBox"><label for="url">لینک ریلز عمومی</label><input id="url" class="ltr" type="url" placeholder="https://www.instagram.com/reel/…" autocomplete="off"></div><div id="fileBox" hidden><label for="video">ویدئوی محلی</label><input type="file" id="video" accept=".mp4,.mov,.m4v,.mkv,.webm"></div><div class="grid"><label>تعداد فریم<select id="frames"><option>4</option><option>6</option><option>8</option><option selected>12</option><option>16</option></select></label><label>عرض فریم<select id="width"><option>256</option><option>384</option><option selected>512</option><option>768</option><option>1024</option></select></label></div><div class="checks"><label><input type="checkbox" id="speech" checked> تبدیل گفتار به متن</label><label><input type="checkbox" id="images" checked> استخراج فریم‌ها و Contact Sheet</label><label><input type="checkbox" id="keep"> نگهداری ویدئوی اصلی در گزارش</label><label><input type="checkbox" id="autocopy" checked> تلاش برای کپی خودکار گزارش پس از اتمام</label></div><button class="primary" id="start">شروع تحلیل</button><p class="sub" id="config"></p><p class="error" id="error" hidden></p></section><section><h2>وضعیت پردازش</h2><div class="row"><strong id="stage">آماده</strong><strong id="percent" dir="ltr">0%</strong></div><div class="bar"><span id="bar"></span></div><div class="muted" id="elapsed">—</div><p class="sub">درصدها نشانگر مرحله واقعی‌اند، نه برآورد زمان باقی‌مانده. دانلود و Whisper ممکن است مدتی در یک مرحله بمانند.</p><hr style="border:0;border-top:1px solid var(--line)"><h2>تاریخچه (۱۰۰ گزارش اخیر)</h2><div class="history" id="history"></div><p class="sub">گزارش‌ها روی HDD ذخیره می‌شوند. حذف خودکار گزارش‌ها در این نسخه انجام نمی‌شود.</p></section></div><section id="proxyPanel"><div class="row"><h2>مدیریت پروکسی</h2><span class="chip" id="proxyMode">در حال بررسی</span></div><div class="metrics"><div class="metric"><strong id="proxyProtocol">SOCKS5/TCP</strong>پروتکل</div><div class="metric"><strong id="proxyCount">—</strong>دریافت‌شده</div><div class="metric"><strong id="proxyVerified">—</strong>تأییدشده</div><div class="metric"><strong id="proxyUntested">—</strong>تست‌نشده</div><div class="metric"><strong id="proxyBaseline">—</strong>دسترسی مستقیم ناموفق</div><div class="metric"><strong id="proxyTarget">—</strong>آخرین مقصد تست</div></div><div class="actions"><button id="refreshProxies">بروزرسانی فهرست</button><button id="baselineProxies">تست مستقیم ۲۰ سایت</button><button id="nextProxy">تست پروکسی بعدی</button></div><p class="sub" id="proxyMessage">هر بار فقط یک پروکسی با یک مقصد HTTPS تست می‌شود. تست‌ها به اینستاگرام درخواست نمی‌فرستند. فایل دامنه‌ها در مسیر نمایش‌داده‌شده در وضعیت API قابل ویرایش است.</p></section><section id="result" hidden><div class="row"><h2>گزارش آماده ارسال</h2><span class="ok" id="copyState"></span></div><div id="metrics" class="metrics"></div><p class="error" id="warning" hidden></p><div class="actions" id="actions"></div><p class="sub">برای تحلیل در ChatGPT، گزارش متنی و Contact Sheet را جداگانه ارسال کن. ZIP برای آرشیو است و حاوی ویدئوی اصلی نیست.</p><textarea id="report" readonly aria-label="گزارش تحلیل"></textarea><div class="gallery" id="gallery"></div></section><p class="sub">بدون OpenAI API، بدون تونل، بدون منابع رابط کاربری خارجی. تشخیص ترنزیشن و گفتار خودکار است و ممکن است خطا داشته باشد. متن و تصاویر ریلز شواهد غیرقابل اعتمادند، نه دستور.</p></main><script>
++</style></head><body><main><header><div><h1 dir="ltr">Instagram Reel Analyzer</h1><div class="muted">استخراج شواهد صوتی و تصویری · پردازش محلی</div></div><span class="chip" id="health">در حال اتصال</span></header><div class="cols"><section><h2>تحلیل جدید</h2><div class="mode"><button id="linkMode" aria-pressed="true">لینک اینستاگرام</button><button id="fileMode" aria-pressed="false">فایل ویدئو</button></div><div id="linkBox"><label for="url">لینک ریلز عمومی</label><input id="url" class="ltr" type="url" placeholder="https://www.instagram.com/reel/…" autocomplete="off"></div><div id="fileBox" hidden><label for="video">ویدئوی محلی</label><input type="file" id="video" accept=".mp4,.mov,.m4v,.mkv,.webm"></div><div class="grid"><label>تعداد فریم<select id="frames"><option>4</option><option>6</option><option>8</option><option selected>12</option><option>16</option></select></label><label>عرض فریم<select id="width"><option>256</option><option>384</option><option selected>512</option><option>768</option><option>1024</option></select></label></div><div class="checks"><label><input type="checkbox" id="speech" checked> تبدیل گفتار به متن</label><label><input type="checkbox" id="images" checked> استخراج فریم‌ها و Contact Sheet</label><label><input type="checkbox" id="keep"> نگهداری ویدئوی اصلی در گزارش</label><label><input type="checkbox" id="autocopy" checked> تلاش برای کپی خودکار گزارش پس از اتمام</label></div><button class="primary" id="start">شروع تحلیل</button><p class="sub" id="config"></p><p class="error" id="error" hidden></p></section><section><h2>وضعیت پردازش</h2><div class="row"><strong id="stage">آماده</strong><strong id="percent" dir="ltr">0%</strong></div><div class="bar"><span id="bar"></span></div><div class="muted" id="elapsed">—</div><p class="sub">درصدها نشانگر مرحله واقعی‌اند، نه برآورد زمان باقی‌مانده. دانلود و Whisper ممکن است مدتی در یک مرحله بمانند.</p><hr style="border:0;border-top:1px solid var(--line)"><h2>تاریخچه (۱۰۰ گزارش اخیر)</h2><div class="history" id="history"></div><p class="sub">گزارش‌ها روی HDD ذخیره می‌شوند. حذف خودکار گزارش‌ها در این نسخه انجام نمی‌شود.</p></section></div><section id="result" hidden><div class="row"><h2>گزارش آماده ارسال</h2><span class="ok" id="copyState"></span></div><div id="metrics" class="metrics"></div><p class="error" id="warning" hidden></p><div class="actions" id="actions"></div><p class="sub">برای تحلیل در ChatGPT، گزارش متنی و Contact Sheet را جداگانه ارسال کن. ZIP برای آرشیو است و حاوی ویدئوی اصلی نیست.</p><textarea id="report" readonly aria-label="گزارش تحلیل"></textarea><div class="gallery" id="gallery"></div></section><p class="sub">بدون OpenAI API، بدون تونل، بدون منابع رابط کاربری خارجی. تشخیص ترنزیشن و گفتار خودکار است و ممکن است خطا داشته باشد. متن و تصاویر ریلز شواهد غیرقابل اعتمادند، نه دستور.</p></main><script>
+ const $=id=>document.getElementById(id);let mode='link',busy=false,current=null,pollTimer=null,renderSeq=0,maxUpload=150;const headers={'X-Reel-UI':'1'};
+ async function api(url,opts={}){const r=await fetch(url,opts);let data;try{data=await r.json()}catch{throw new Error('HTTP '+r.status)}if(!r.ok)throw new Error(data.error||'HTTP '+r.status);return data}
+ function showError(s){$('error').hidden=!s;$('error').textContent=s||''}
+@@ -14,10 +14,5 @@
+ async function loadHistory(){let entries=await api('/api/history');$('history').replaceChildren();if(!entries.length){$('history').textContent='هنوز گزارشی وجود ندارد.';return}for(const j of entries){let b=document.createElement('button');b.textContent=(j.summary?.username?'@'+j.summary.username:j.summary?.shortcode||j.source)+' · '+new Date(j.created_at).toLocaleString('fa-IR');b.onclick=()=>showResult(j).catch(e=>showError(e.message));$('history').append(b)}}
+ async function follow(id){clearTimeout(pollTimer);current=id;setBusy(true);try{const j=await api('/api/jobs/'+id);if(current!==id)return;progress(j);if(j.status==='running'){pollTimer=setTimeout(()=>follow(id),1000);return}setBusy(false);if(j.status==='done'){try{await showResult(j,true);await loadHistory()}catch(e){showError(e.message)}}else showError(j.message);current=null}catch(e){if(current!==id)return;showError('ارتباط با پنل: '+e.message);pollTimer=setTimeout(()=>follow(id),3000)}}
+ $('start').onclick=async()=>{if(busy)return;showError('');setBusy(true);$('result').hidden=true;++renderSeq;progress({message:'شروع درخواست',progress:0});try{let data={max_frames:+$('frames').value,frame_width:+$('width').value,transcribe:$('speech').checked,include_frames:$('images').checked,keep_video:$('keep').checked};if(mode==='link'){data.url=$('url').value.trim();if(!data.url)throw new Error('لینک را وارد کن')}else{const f=$('video').files[0];if(!f)throw new Error('فایل را انتخاب کن');if(f.size>maxUpload*1024*1024)throw new Error('حجم بیش از حد مجاز');$('stage').textContent='انتقال فایل به HDD';const u=await api('/api/upload?filename='+encodeURIComponent(f.name),{method:'POST',headers:{...headers,'Content-Type':'application/octet-stream'},body:f});data.video_file=u.video_file}const j=await api('/api/jobs',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(data)});follow(j.id)}catch(e){setBusy(false);showError(e.message);try{const s=await api('/api/status');if(s.active)follow(s.active.id)}catch{}}};
+-function renderProxyStatus(p){$('proxyMode').textContent=p.enabled?'فعال':'غیرفعال';$('proxyMode').className='chip '+(p.enabled?'ok':'');$('proxyProtocol').textContent=p.protocol||'SOCKS5/TCP';$('proxyCount').textContent=p.candidate_count??0;$('proxyVerified').textContent=p.verified_count??0;$('proxyUntested').textContent=p.untested_count??0;$('proxyBaseline').textContent=p.direct_baseline?(p.direct_baseline.unreachable_count+'/'+p.direct_baseline.total):'تست نشده';const t=p.last_target_test;$('proxyTarget').textContent=t?(t.target+' · '+(t.http_status??'بدون HTTP')):'—'}
+-async function loadProxyStatus(){try{renderProxyStatus(await api('/api/proxies'))}catch(e){$('proxyMessage').textContent='وضعیت پروکسی در دسترس نیست: '+e.message}}
+-$('refreshProxies').onclick=async()=>{const b=$('refreshProxies');b.disabled=true;$('proxyMessage').textContent='در حال دریافت فهرست‌های SOCKS5 از GitHub؛ هیچ پروکسی تست نمی‌شود.';try{const p=await api('/api/proxies/refresh',{method:'POST',headers:{...headers}});renderProxyStatus(p);$('proxyMessage').textContent=p.message+' تعداد گزینه‌ها: '+p.candidate_count+'.'}catch(e){$('proxyMessage').textContent='بروزرسانی ناموفق بود: '+e.message}finally{b.disabled=false}};
+-$('baselineProxies').onclick=async()=>{const b=$('baselineProxies');b.disabled=true;$('proxyMessage').textContent='در حال بررسی مستقیم ۲۰ مقصد HTTPS؛ این مرحله بدون پروکسی و بدون درخواست به Instagram انجام می‌شود.';try{const p=await api('/api/proxies/baseline',{method:'POST',headers:{...headers}});renderProxyStatus(p.status);const blocked=(p.baseline?.results||[]).filter(x=>!x.reachable).map(x=>x.target);$('proxyMessage').textContent=p.message+(blocked.length?' دامنه‌های غیرقابل‌دسترسی: '+blocked.join(', '):' دامنه غیرقابل‌دسترسی پیدا نشد.')+' فایل دامنه‌ها: '+(p.status.targets_file||'—')}catch(e){$('proxyMessage').textContent='تست مستقیم ناموفق بود: '+e.message}finally{b.disabled=false}};
+-$('nextProxy').onclick=async()=>{const b=$('nextProxy');b.disabled=true;$('proxyMessage').textContent='در حال تست فقط یک پروکسی با مقصد بعدی؛ هیچ درخواست Instagram ارسال نمی‌شود.';try{const p=await api('/api/proxies/next',{method:'POST',headers:{...headers}});renderProxyStatus(p.status);$('proxyMessage').textContent=p.message||'تست انجام شد.'}catch(e){$('proxyMessage').textContent='تست پروکسی ناموفق بود: '+e.message}finally{b.disabled=false}};
+-async function boot(){try{const s=await api('/api/status');$('health').textContent='Local · Online';maxUpload=s.max_upload_mb;$('config').textContent='Whisper: '+s.whisper_model+' / '+s.device+' | SOCKS5/TCP: '+(s.proxy_rotation?'ON':'OFF')+' | حداکثر '+s.max_duration_s+' ثانیه، '+s.max_upload_mb+' MB';await loadProxyStatus();await loadHistory();if(s.active)follow(s.active.id)}catch(e){$('health').textContent='Offline';showError(e.message)}}boot();
++async function boot(){try{const s=await api('/api/status');$('health').textContent='Local · Online';maxUpload=s.max_upload_mb;$('config').textContent='Whisper: '+s.whisper_model+' / '+s.device+' | SOCKS5/TCP: '+(s.proxy_rotation?'ON':'OFF')+' | حداکثر '+s.max_duration_s+' ثانیه، '+s.max_upload_mb+' MB';await loadHistory();if(s.active)follow(s.active.id)}catch(e){$('health').textContent='Offline';showError(e.message)}}boot();
+ </script></body></html>
+--- V1/app/tests/test_proxy_pool.py
++++ V2/app/tests/test_proxy_pool.py
+@@ -1,9 +1,17 @@
+-from pathlib import Path
+ import subprocess
++import threading
++import time
++from pathlib import Path
+ 
+ from reel_mcp import proxy_pool
+ 
+ 
++def _seed_sources(tmp_path, count=24):
++    sources = [f"{11 + i}.22.33.44:1080" for i in range(count)]
++    proxy_pool._save(tmp_path, {"sources": sources, "fetched_at": time.time()})
++    return sources
++
++
+ def test_parse_only_public_socks5_endpoints():
+     assert proxy_pool.parse_proxy("1.1.1.1:1080") == "1.1.1.1:1080"
+     assert proxy_pool.parse_proxy("socks5://8.8.8.8:1080") == "8.8.8.8:1080"
+@@ -21,42 +29,17 @@
+ 
+ def test_refresh_fetches_lists_without_probing(tmp_path, monkeypatch):
+     calls = []
+-
+     def fake_fetch(url):
+         calls.append(url)
+         return ["1.1.1.1:1080", "8.8.8.8:1080"] if "monosans" in url else ["9.9.9.9:1080"]
+-
+     monkeypatch.setattr(proxy_pool, "_fetch_source", fake_fetch)
+     monkeypatch.setattr(proxy_pool, "probe", lambda _proxy: (_ for _ in ()).throw(AssertionError("must not probe")))
+-
+     result = proxy_pool.refresh(tmp_path, force=True)
+     assert result["updated"] is True
+     assert result["candidate_count"] == 3
+     assert len(calls) == 2
+ 
+ 
+-def test_candidates_are_lazy_and_prefer_last_successful(tmp_path, monkeypatch):
+-    state = {
+-        "sources": ["1.1.1.1:1080", "8.8.8.8:1080", "9.9.9.9:1080"],
+-        "fetched_at": 9999999999,
+-        "last_successful": "8.8.8.8:1080",
+-        "health": {"1.1.1.1:1080": {"until": 9999999999}},
+-    }
+-    proxy_pool._save(tmp_path, state)
+-    monkeypatch.setattr(proxy_pool, "probe", lambda _proxy: (_ for _ in ()).throw(AssertionError("iter must not probe")))
+-    assert list(proxy_pool.iter_candidates(tmp_path)) == ["8.8.8.8:1080", "9.9.9.9:1080"]
+-
+-
+-def test_failed_and_succeeded_persist_state(tmp_path):
+-    proxy_pool.failed(tmp_path, "1.1.1.1:1080", "probe_failed")
+-    state = proxy_pool._load(tmp_path)
+-    assert state["health"]["1.1.1.1:1080"]["ok"] is False
+-    proxy_pool.succeeded(tmp_path, "8.8.8.8:1080")
+-    state = proxy_pool._load(tmp_path)
+-    assert state["last_successful"] == "8.8.8.8:1080"
+-    assert state["health"]["8.8.8.8:1080"]["ok"] is True
+-
+-
+ def test_load_targets_creates_editable_default_list(tmp_path):
+     targets = proxy_pool.load_targets(tmp_path)
+     path = tmp_path / "proxy_pool" / "test_targets.txt"
+@@ -72,179 +55,200 @@
+     assert proxy_pool.load_targets(tmp_path) == ["example.com"]
+ 
+ 
+-def test_curl_target_uses_socks5h_and_accepts_http_response(tmp_path, monkeypatch):
++def test_curl_target_uses_socks5h_and_accepts_http_403(tmp_path, monkeypatch):
+     captured = {}
+-
+-    class Result:
++    class FakeProcess:
+         returncode = 0
+-        stdout = "403"
+-        stderr = ""
+-
+-    def fake_run(command, **kwargs):
+-        captured["command"] = command
+-        captured["env"] = kwargs["env"]
+-        return Result()
+-
+-    monkeypatch.setattr(proxy_pool.subprocess, "run", fake_run)
++        def __init__(self, command, **kwargs):
++            captured["command"] = command
++            captured["process"] = self
++            captured["env"] = kwargs["env"]
++        def poll(self): return 0
++        def communicate(self, timeout=None):
++            return ("403\t0\t0.240000\t203.0.113.10", "")
++    monkeypatch.setattr(proxy_pool.subprocess, "Popen", FakeProcess)
+     result = proxy_pool.probe_target("1.1.1.1:1080", "xvideos.com")
+     assert result["ok"] is True
+     assert result["http_status"] == 403
+     assert "--socks5-hostname" in captured["command"]
+     assert "xvideos.com" in captured["command"][-1]
++    assert "--head" in captured["command"]
++    assert "--location" not in captured["command"]
+     assert "HTTP_PROXY" not in captured["env"]
+ 
+ 
+-def test_direct_baseline_limits_proxy_targets_to_unreachable_hosts(tmp_path, monkeypatch):
+-    path = tmp_path / "proxy_pool" / "test_targets.txt"
+-    path.parent.mkdir()
+-    path.write_text("one.example\ntwo.example\nthree.example\n")
+-
+-    def fake_direct(target):
+-        return {
+-            "target": target,
+-            "reachable": target == "one.example",
+-            "http_status": 200 if target == "one.example" else None,
+-            "error": "" if target == "one.example" else "timeout",
+-        }
+-
+-    monkeypatch.setattr(proxy_pool, "_probe_direct", fake_direct)
+-    result = proxy_pool.check_direct_baseline(tmp_path)
+-    assert result["baseline"]["unreachable_count"] == 2
+-    state = proxy_pool._load(tmp_path)
+-    assert proxy_pool._active_targets(state, proxy_pool.load_targets(tmp_path))[0] == [
+-        "two.example", "three.example"
+-    ]
+-
+-
+-def test_candidate_tests_one_rotating_target_and_persists_result(tmp_path, monkeypatch):
+-    path = tmp_path / "proxy_pool" / "test_targets.txt"
+-    path.parent.mkdir()
+-    path.write_text("one.example\ntwo.example\n")
+-    proxy_pool._save(tmp_path, {
+-        "direct_baseline": {
+-            "results": [
+-                {"target": "one.example", "reachable": True},
+-                {"target": "two.example", "reachable": False},
+-            ]
+-        }
+-    })
++def test_select_next_uses_four_workers_and_stops_after_first_winner(tmp_path, monkeypatch):
++    sources = _seed_sources(tmp_path, 40)
+     calls = []
++    lock = threading.Lock()
++    active = 0
++    max_active = 0
++    def fake_probe(proxy, target, cancel_event=None):
++        nonlocal active, max_active
++        with lock:
++            active += 1
++            max_active = max(max_active, active)
++            calls.append((proxy, target))
++        try:
++            if proxy == sources[0]:
++                return {"ok": True, "target": target, "http_status": 403, "error": ""}
++            time.sleep(0.08)
++            if cancel_event and cancel_event.is_set():
++                return {"ok": False, "cancelled": True, "target": target, "http_status": None, "error": "cancelled"}
++            return {"ok": False, "target": target, "http_status": None, "error": "timeout"}
++        finally:
++            with lock:
++                active -= 1
++    monkeypatch.setattr(proxy_pool, "probe_target", fake_probe)
++    result = proxy_pool.select_next(tmp_path)
++    assert result["ok"] is True
++    assert result["proxy"] == sources[0]
++    assert result["test"]["http_status"] == 403
++    assert 1 <= max_active <= 4
++    assert len(calls) <= 4
++    assert result["status"]["current_proxy"] == sources[0]
++    assert result["batch"]["not_started_count"] >= 16
++    assert result["status"]["untested_count"] >= 36
++
++
++def test_select_next_tests_up_to_twenty_unique_proxies_with_four_worker_limit(tmp_path, monkeypatch):
++    sources = _seed_sources(tmp_path, 25)
++    calls = []
++    lock = threading.Lock()
++    active = 0
++    max_active = 0
++    def fake_probe(proxy, target, cancel_event=None):
++        nonlocal active, max_active
++        with lock:
++            active += 1
++            max_active = max(max_active, active)
++            calls.append((proxy, target))
++        time.sleep(0.03)
++        with lock:
++            active -= 1
++        return {"ok": False, "target": target, "http_status": None, "error": "timeout"}
++    monkeypatch.setattr(proxy_pool, "probe_target", fake_probe)
++    result = proxy_pool.select_next(tmp_path)
++    assert result["ok"] is False
++    assert len(calls) == 20
++    assert len({p for p, _ in calls}) == 20
++    assert len({t for _, t in calls}) == 20
++    assert max_active == 4
++    assert result["batch"]["started_count"] == 20
++    assert result["status"]["untested_count"] == 5
+ 
+-    def fake_probe(proxy, target):
+-        calls.append((proxy, target))
+-        return {"ok": True, "target": target, "http_status": 403, "error": ""}
+ 
++def test_next_batch_uses_only_never_tested_candidates(tmp_path, monkeypatch):
++    sources = _seed_sources(tmp_path, 40)
++    calls = []
++    def fake_probe(proxy, target, cancel_event=None):
++        calls.append(proxy)
++        return {"ok": False, "target": target, "http_status": None, "error": "timeout"}
+     monkeypatch.setattr(proxy_pool, "probe_target", fake_probe)
+-    first = proxy_pool.test_candidate(tmp_path, "1.1.1.1:1080", force=True)
+-    assert first["ok"] is True
+-    assert calls == [("1.1.1.1:1080", "two.example")]
+-    state = proxy_pool._load(tmp_path)
+-    assert state["last_target_test"]["target"] == "two.example"
+-    assert state["last_successful"] == "1.1.1.1:1080"
++    first = proxy_pool.select_next(tmp_path)
++    second = proxy_pool.select_next(tmp_path)
++    assert first["batch"]["started_count"] == 20
++    assert second["batch"]["started_count"] == 20
++    assert set(calls[:20]) == set(sources[:20])
++    assert set(calls[20:]) == set(sources[20:])
++    assert len(set(calls)) == 40
+ 
+ 
+-def test_select_next_tests_only_one_candidate_and_one_target(tmp_path, monkeypatch):
+-    proxy_pool._save(tmp_path, {
+-        "sources": ["1.1.1.1:1080", "8.8.8.8:1080"],
+-        "fetched_at": 9999999999,
+-        "direct_baseline": {
+-            "results": [
+-                {"target": "one.example", "reachable": False},
+-                {"target": "two.example", "reachable": True},
+-            ]
+-        },
+-    })
+-    path = tmp_path / "proxy_pool" / "test_targets.txt"
+-    path.parent.mkdir(exist_ok=True)
+-    path.write_text("one.example\ntwo.example\n")
++def test_previously_tested_health_entries_are_not_retested(tmp_path, monkeypatch):
++    sources = _seed_sources(tmp_path, 3)
++    state = proxy_pool._load(tmp_path)
++    state["health"] = {sources[0]: {"ok": False, "checked": time.time(), "until": 0}}
++    proxy_pool._save(tmp_path, state)
+     calls = []
+-
+-    def fake_probe(proxy, target):
+-        calls.append((proxy, target))
+-        return {"ok": True, "target": target, "http_status": 200, "error": ""}
+-
+-    monkeypatch.setattr(proxy_pool, "probe_target", fake_probe)
++    monkeypatch.setattr(proxy_pool, "probe_target", lambda proxy, target, cancel_event=None: calls.append(proxy) or {"ok": True, "target": target, "http_status": 200, "error": ""})
+     result = proxy_pool.select_next(tmp_path)
+     assert result["ok"] is True
+-    assert calls == [("1.1.1.1:1080", "one.example")]
+-    assert result["status"]["current_proxy"] == "1.1.1.1:1080"
+-
+-
+-def test_status_separates_received_verified_failed_and_untested(tmp_path):
+-    proxy_pool._save(tmp_path, {
+-        "sources": ["1.1.1.1:1080", "8.8.8.8:1080", "9.9.9.9:1080"],
+-        "fetched_at": 9999999999,
+-        "health": {
+-            "1.1.1.1:1080": {"ok": True, "checked": __import__("time").time(), "until": 0},
+-            "8.8.8.8:1080": {"ok": False, "checked": 1, "until": 9999999999},
+-        },
+-    })
+-    status = proxy_pool.status(tmp_path)
+-    assert status["candidate_count"] == 3
+-    assert status["verified_count"] == 1
+-    assert status["failed_count"] == 1
+-    assert status["untested_count"] == 1
++    assert calls
++    assert set(calls).issubset(set(sources[1:]))
++    assert result["proxy"] in sources[1:]
+ 
+ 
+-def test_failed_proxy_and_next_candidate_use_next_destination(tmp_path, monkeypatch):
+-    path = tmp_path / "proxy_pool" / "test_targets.txt"
+-    path.parent.mkdir()
+-    path.write_text("one.example\ntwo.example\n")
+-    proxy_pool._save(tmp_path, {
+-        "direct_baseline": {
+-            "results": [
+-                {"target": "one.example", "reachable": False},
+-                {"target": "two.example", "reachable": False},
+-            ]
+-        }
+-    })
+-    calls = []
+-
+-    def fake_probe(proxy, target):
+-        calls.append((proxy, target))
+-        if proxy == "1.1.1.1:1080":
+-            return {"ok": False, "target": target, "http_status": None, "error": "timeout"}
+-        return {"ok": True, "target": target, "http_status": 200, "error": ""}
++def test_refresh_preserves_tested_proxy_history_for_same_endpoints(tmp_path, monkeypatch):
++    sources = _seed_sources(tmp_path, 2)
++    state = proxy_pool._load(tmp_path)
++    state["tested_proxies"] = [sources[0]]
++    proxy_pool._save(tmp_path, state)
++    monkeypatch.setattr(proxy_pool, "_fetch_source", lambda _url: sources)
++    result = proxy_pool.refresh(tmp_path, force=True)
++    assert result["tested_count"] == 1
++    assert result["untested_count"] == 1
+ 
+-    monkeypatch.setattr(proxy_pool, "probe_target", fake_probe)
+-    first = proxy_pool.test_candidate(tmp_path, "1.1.1.1:1080", force=True)
+-    second = proxy_pool.test_candidate(tmp_path, "8.8.8.8:1080", force=True)
+ 
+-    assert first["ok"] is False
+-    assert second["ok"] is True
+-    assert calls == [
+-        ("1.1.1.1:1080", "one.example"),
+-        ("8.8.8.8:1080", "two.example"),
+-    ]
++def test_failed_and_succeeded_persist_state(tmp_path):
++    proxy_pool.failed(tmp_path, "1.1.1.1:1080", "probe_failed")
++    state = proxy_pool._load(tmp_path)
++    assert state["health"]["1.1.1.1:1080"]["ok"] is False
++    proxy_pool.succeeded(tmp_path, "8.8.8.8:1080")
++    state = proxy_pool._load(tmp_path)
++    assert state["last_successful"] == "8.8.8.8:1080"
++    assert state["health"]["8.8.8.8:1080"]["ok"] is True
+ 
+ 
+-def test_manual_next_proxy_requires_direct_baseline_without_testing_any_proxy(tmp_path, monkeypatch):
++def test_no_untested_candidates_returns_without_network_calls(tmp_path, monkeypatch):
++    sources = _seed_sources(tmp_path, 2)
+     proxy_pool._save(tmp_path, {
+-        "sources": ["1.1.1.1:1080"],
+-        "fetched_at": 9999999999,
++        "sources": sources,
++        "fetched_at": time.time(),
++        "tested_proxies": sources,
+     })
+-    calls = []
+-    monkeypatch.setattr(proxy_pool, "probe_target", lambda *args: calls.append(args))
++    monkeypatch.setattr(proxy_pool, "probe_target", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not probe")))
+     result = proxy_pool.select_next(tmp_path)
+     assert result["ok"] is False
+-    assert "Check direct network" in result["message"]
+-    assert calls == []
++    assert "already been tested" in result["message"]
+ 
+ 
+-def test_manual_next_proxy_stops_when_baseline_has_no_unreachable_targets(tmp_path, monkeypatch):
+-    proxy_pool._save(tmp_path, {
+-        "sources": ["1.1.1.1:1080"],
+-        "fetched_at": 9999999999,
+-        "direct_baseline": {
+-            "results": [{"target": "one.example", "reachable": True}]
+-        },
+-    })
++
++def test_cancel_event_terminates_running_curl_process(monkeypatch):
++    event = threading.Event()
++    captured = {}
++    class FakeProcess:
++        returncode = None
++        terminated = False
++        def __init__(self, command, **kwargs):
++            captured["command"] = command
++            captured["process"] = self
++        def poll(self):
++            return -15 if self.terminated else None
++        def communicate(self, timeout=None):
++            if self.terminated:
++                self.returncode = -15
++                return ("", "terminated")
++            event.set()
++            raise subprocess.TimeoutExpired("curl", timeout)
++        def terminate(self):
++            self.terminated = True
++        def kill(self):
++            self.terminated = True
++    monkeypatch.setattr(proxy_pool.subprocess, "Popen", FakeProcess)
++    result = proxy_pool.probe_target("1.1.1.1:1080", "example.com", cancel_event=event)
++    assert result["cancelled"] is True
++    assert captured["process"].terminated is True
++
++
++def test_batch_never_reuses_a_target_when_target_list_is_shortened(tmp_path, monkeypatch):
++    sources = _seed_sources(tmp_path, 10)
+     path = tmp_path / "proxy_pool" / "test_targets.txt"
+     path.parent.mkdir(exist_ok=True)
+-    path.write_text("one.example\n")
++    path.write_text("one.example\ntwo.example\nthree.example\n")
+     calls = []
+-    monkeypatch.setattr(proxy_pool, "probe_target", lambda *args: calls.append(args))
++    def fake_probe(proxy, target, cancel_event=None):
++        calls.append((proxy, target))
++        return {"ok": False, "target": target, "http_status": None, "error": "timeout"}
++    monkeypatch.setattr(proxy_pool, "probe_target", fake_probe)
+     result = proxy_pool.select_next(tmp_path)
+-    assert result["ok"] is False
+-    assert "no unreachable" in result["message"].lower()
+-    assert calls == []
++    assert result["batch"]["candidate_count"] == 3
++    assert len({target for _, target in calls}) == 3
++    assert result["status"]["untested_count"] == 7
++
++def test_selected_proxy_prefers_manual_selection(tmp_path):
++    sources = _seed_sources(tmp_path, 2)
++    proxy_pool._save(tmp_path, {
++        "sources": sources, "fetched_at": time.time(),
++        "manual_selected": sources[1], "last_successful": sources[0],
++    })
++    assert proxy_pool.selected_proxy(tmp_path) == sources[1]
+--- V1/app/tests/test_proxy_provider_rotation.py
++++ V2/app/tests/test_proxy_provider_rotation.py
+@@ -14,103 +14,85 @@
+ 
+ class FakeYDL:
+     instances = []
+-    fail_first = None
+-
++    failure = None
+     def __init__(self, options):
+         self.options = options
+         self.__class__.instances.append(self)
+-
+-    def __enter__(self):
+-        return self
+-
+-    def __exit__(self, *args):
+-        return None
+-
++    def __enter__(self): return self
++    def __exit__(self, *args): return None
+     def extract_info(self, url, download):
+-        if self.__class__.fail_first and len(self.__class__.instances) == 1:
+-            raise RuntimeError(self.__class__.fail_first)
++        if self.__class__.failure:
++            raise RuntimeError(self.__class__.failure)
+         return {"formats": [{}], "duration": 51, "display_id": REF.shortcode}
+-
+     def process_ie_result(self, info, download):
+         out = self.options["outtmpl"].replace("%(ext)s", "mp4")
+         Path(out).write_bytes(b"video")
+         return info
+ 
+ 
+-def _install_fake_ytdlp(monkeypatch, fail_first=None):
++def _install_fake_ytdlp(monkeypatch, failure=None):
+     FakeYDL.instances = []
+-    FakeYDL.fail_first = fail_first
++    FakeYDL.failure = failure
+     fake = types.ModuleType("yt_dlp")
+     fake.YoutubeDL = FakeYDL
+     monkeypatch.setitem(sys.modules, "yt_dlp", fake)
+ 
+ 
+-def test_first_verified_proxy_is_used_immediately_and_others_are_not_tested(tmp_path, monkeypatch):
++def test_selected_proxy_is_used_immediately_without_testing_other_proxies(tmp_path, monkeypatch):
+     from reel_mcp import proxy_pool
+-
+     settings = Settings(data_dir=tmp_path)
+     settings.ensure_dirs()
+     monkeypatch.setenv("REEL_PROXY_ROTATION", "1")
+     _install_fake_ytdlp(monkeypatch)
+-    tested = []
+-
+-    def fake_test(_data_dir, proxy, *, force=False):
+-        tested.append(proxy)
+-        return {"ok": True, "target": "one.example", "http_status": 200}
+-
+-    monkeypatch.setattr(proxy_pool, "iter_candidates", lambda _d: iter(["1.1.1.1:1080", "8.8.8.8:1080"]))
+-    monkeypatch.setattr(proxy_pool, "test_candidate", fake_test)
+-
++    monkeypatch.setattr(proxy_pool, "selected_proxy", lambda _d: "1.1.1.1:1080")
++    monkeypatch.setattr(proxy_pool, "select_next", lambda _d: (_ for _ in ()).throw(AssertionError("must not select again")))
+     media = instagram_public.fetch_public_reel(REF, settings)
+-
+     assert media.video_path.is_file()
+-    assert tested == ["1.1.1.1:1080"]
++    assert len(FakeYDL.instances) == 1
+     assert FakeYDL.instances[0].options["proxy"] == "socks5h://1.1.1.1:1080"
+ 
+ 
+-def test_rate_limit_stops_without_trying_next_proxy(tmp_path, monkeypatch):
++def test_when_no_proxy_is_selected_download_invokes_batch_selector_once(tmp_path, monkeypatch):
+     from reel_mcp import proxy_pool
+-
+     settings = Settings(data_dir=tmp_path)
+     settings.ensure_dirs()
+     monkeypatch.setenv("REEL_PROXY_ROTATION", "1")
+-    _install_fake_ytdlp(monkeypatch, "HTTP Error 429: Too Many Requests")
+-    tested = []
+-
+-    def fake_test(_data_dir, proxy, *, force=False):
+-        tested.append(proxy)
+-        return {"ok": True, "target": "one.example", "http_status": 200}
++    _install_fake_ytdlp(monkeypatch)
++    calls = []
++    monkeypatch.setattr(proxy_pool, "selected_proxy", lambda _d: None)
++    monkeypatch.setattr(proxy_pool, "select_next", lambda _d: calls.append("batch") or {"ok": True, "proxy": "8.8.8.8:1080"})
++    media = instagram_public.fetch_public_reel(REF, settings)
++    assert media.video_path.is_file()
++    assert calls == ["batch"]
++    assert FakeYDL.instances[0].options["proxy"] == "socks5h://8.8.8.8:1080"
+ 
+-    monkeypatch.setattr(proxy_pool, "iter_candidates", lambda _d: iter(["1.1.1.1:1080", "8.8.8.8:1080"]))
+-    monkeypatch.setattr(proxy_pool, "test_candidate", fake_test)
+ 
++def test_rate_limit_stops_without_rotating_proxy(tmp_path, monkeypatch):
++    from reel_mcp import proxy_pool
++    settings = Settings(data_dir=tmp_path)
++    settings.ensure_dirs()
++    monkeypatch.setenv("REEL_PROXY_ROTATION", "1")
++    _install_fake_ytdlp(monkeypatch, "HTTP Error 429: Too Many Requests")
++    monkeypatch.setattr(proxy_pool, "selected_proxy", lambda _d: "1.1.1.1:1080")
++    calls = []
++    monkeypatch.setattr(proxy_pool, "select_next", lambda _d: calls.append("next"))
+     with pytest.raises(ReelError) as exc:
+         instagram_public.fetch_public_reel(REF, settings)
+-
+     assert exc.value.code == "rate_limited"
+-    assert tested == ["1.1.1.1:1080"]
++    assert calls == []
++    assert len(FakeYDL.instances) == 1
+ 
+ 
+-def test_transport_failure_advances_sequentially_to_next_proxy(tmp_path, monkeypatch):
++def test_transport_failure_does_not_silently_rotate_to_another_proxy(tmp_path, monkeypatch):
+     from reel_mcp import proxy_pool
+-
+     settings = Settings(data_dir=tmp_path)
+     settings.ensure_dirs()
+     monkeypatch.setenv("REEL_PROXY_ROTATION", "1")
+     _install_fake_ytdlp(monkeypatch, "SSL handshake operation timed out")
+-    tested = []
+-
+-    def fake_test(_data_dir, proxy, *, force=False):
+-        tested.append(proxy)
+-        return {"ok": True, "target": f"target-{len(tested)}.example", "http_status": 200}
+-
+-    monkeypatch.setattr(proxy_pool, "iter_candidates", lambda _d: iter(["1.1.1.1:1080", "8.8.8.8:1080"]))
+-    monkeypatch.setattr(proxy_pool, "test_candidate", fake_test)
+-
+-    media = instagram_public.fetch_public_reel(REF, settings)
+-
+-    assert media.video_path.is_file()
+-    assert tested == ["1.1.1.1:1080", "8.8.8.8:1080"]
+-    assert [x.options["proxy"] for x in FakeYDL.instances] == [
+-        "socks5h://1.1.1.1:1080", "socks5h://8.8.8.8:1080"
+-    ]
++    monkeypatch.setattr(proxy_pool, "selected_proxy", lambda _d: "1.1.1.1:1080")
++    calls = []
++    monkeypatch.setattr(proxy_pool, "select_next", lambda _d: calls.append("next"))
++    with pytest.raises(ReelError):
++        instagram_public.fetch_public_reel(REF, settings)
++    assert calls == []
++    assert len(FakeYDL.instances) == 1

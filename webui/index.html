@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1020">
+  <title>Socializer — Video Content Analyzer</title>
+  <style>
+    :root{
+      color-scheme:dark;
+      --bg:#0b1020;
+      --surface:#111a2b;
+      --surface-2:#192438;
+      --surface-3:#202d43;
+      --line:#2b3a52;
+      --text:#edf2fb;
+      --muted:#94a5bd;
+      --accent:#8b5cf6;
+      --accent-2:#a78bfa;
+      --green:#34d399;
+      --red:#fb7185;
+      --amber:#fbbf24;
+      --progress:0%;
+      font-synthesis:none;
+    }
+    *{box-sizing:border-box}
+    html{min-width:320px;background:var(--bg)}
+    body{
+      margin:0;
+      min-height:100vh;
+      color:var(--text);
+      background:radial-gradient(ellipse at 82% -15%,rgba(139,92,246,.16),transparent 36%),radial-gradient(ellipse at 0% 40%,rgba(56,189,248,.07),transparent 30%),var(--bg);
+      font:14px/1.6 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,sans-serif;
+    }
+    button,input,select,textarea{font:inherit}
+    button,a{ -webkit-tap-highlight-color:transparent }
+    button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent-2);outline-offset:2px}
+    [hidden]{display:none!important}
+    .app-shell{width:min(1240px,100%);margin:0 auto;padding:24px 24px 42px}
+    .topbar{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:4px 0 20px;border-bottom:1px solid rgba(148,165,189,.18)}
+    .brand{display:flex;align-items:center;gap:12px;min-width:0}
+    .brand-mark{width:44px;height:44px;display:grid;place-items:center;flex:none;border-radius:14px;background:linear-gradient(145deg,#9b72ff,#6d43df);box-shadow:0 8px 26px rgba(139,92,246,.28);color:white}
+    .brand-mark svg{width:23px;height:23px}
+    .brand-name{font-size:17px;font-weight:850;letter-spacing:.11em;line-height:1.15}
+    .brand-subtitle{margin-top:4px;color:var(--muted);font-size:10px;font-weight:650;letter-spacing:.16em;text-transform:uppercase}
+    .header-right{display:flex;align-items:center;gap:10px}
+    .language-switch{display:inline-flex;align-items:center;gap:3px;padding:3px;border:1px solid var(--line);border-radius:999px;background:rgba(17,26,43,.75)}
+    .language-switch button{min-width:35px;padding:5px 9px;border:0;border-radius:999px;background:transparent;color:var(--muted);font-size:10px;font-weight:800;line-height:1.4}
+    .language-switch button[aria-pressed="true"]{background:var(--surface-3);color:#fff;box-shadow:inset 0 0 0 1px rgba(167,139,250,.32)}
+    .language-switch button{white-space:nowrap}
+    .health-chip{display:inline-flex;align-items:center;gap:8px;padding:7px 12px;border:1px solid var(--line);border-radius:999px;background:rgba(17,26,43,.75);color:var(--green);font-size:12px;font-weight:700;white-space:nowrap}
+    .health-chip:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 12px currentColor}
+    .hero{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;padding:27px 2px 22px}
+    .eyebrow{margin:0 0 7px;color:var(--accent-2);font-size:10px;font-weight:800;letter-spacing:.18em;text-transform:uppercase}
+    h1{margin:0;font-size:clamp(25px,4vw,36px);line-height:1.16;letter-spacing:-.04em;font-weight:800}
+    .hero-copy>p:last-child{margin:9px 0 0;color:var(--muted);font-size:14px}
+    .hero-note{display:flex;align-items:center;gap:8px;padding:9px 12px;border:1px solid rgba(139,92,246,.25);border-radius:12px;background:rgba(139,92,246,.08);color:#c9b9ff;font-size:11px;white-space:nowrap}
+    .hero-note svg{width:15px;height:15px;flex:none}
+    .main-grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(330px,.8fr);gap:16px;align-items:stretch}
+    .panel{min-width:0;border:1px solid var(--line);border-radius:18px;background:linear-gradient(180deg,rgba(25,36,56,.98),rgba(17,26,43,.98));box-shadow:0 12px 34px rgba(0,0,0,.13)}
+    .source-panel,.status-panel,.history-panel,.proxy-panel,.result-panel{padding:21px}
+    .section-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:17px}
+    .section-heading h2{margin:0;font-size:16px;font-weight:780;letter-spacing:-.015em}
+    .section-heading p{margin:4px 0 0;color:var(--muted);font-size:12px}
+    .section-index{display:inline-grid;place-items:center;width:27px;height:27px;margin-right:8px;border:1px solid rgba(167,139,250,.35);border-radius:9px;background:rgba(139,92,246,.12);color:#c4b5fd;font-size:10px;font-weight:800;vertical-align:middle}
+    .source-badges{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+    .source-badge{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border:1px solid var(--line);border-radius:999px;background:rgba(11,16,32,.48);color:#cbd5e1;font-size:10px;font-weight:750;white-space:nowrap}
+    .source-badge.instagram{color:#c4b5fd;border-color:rgba(167,139,250,.25)}
+    .source-badge.youtube{color:#fca5a5;border-color:rgba(248,113,113,.25)}
+    .source-badge.shorts{color:#93c5fd;border-color:rgba(96,165,250,.25)}
+    .mode{display:flex;gap:6px;padding:4px;margin-bottom:15px;border:1px solid rgba(148,165,189,.12);border-radius:12px;background:rgba(8,13,25,.45);width:max-content;max-width:100%}
+    .mode button{border:0;border-radius:8px;background:transparent;color:var(--muted);padding:7px 13px;font-size:12px;font-weight:700;cursor:pointer}
+    .mode button[aria-pressed=true]{background:var(--surface-3);color:#e9ddff;box-shadow:inset 0 0 0 1px rgba(167,139,250,.3)}
+    label.field-label{display:block;margin:0 0 7px;color:#cbd5e1;font-size:12px;font-weight:650}
+    input:not([type=checkbox]):not([type=file]),select,textarea{width:100%;min-width:0;border:1px solid #35445e;border-radius:10px;background:#0d1524;color:var(--text);padding:12px 13px;transition:border-color .15s,box-shadow .15s}
+    input:not([type=checkbox]):not([type=file]):focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(139,92,246,.13);outline:0}
+    input::placeholder{color:#6f819b}
+    .ltr{direction:ltr;text-align:left}
+    html[dir="rtl"] body{font-family:Tahoma,Arial,system-ui,sans-serif}
+    html[dir="rtl"] .section-index{margin-right:0;margin-left:8px}
+    html[dir="rtl"] .history{padding-right:0;padding-left:2px}
+    html[dir="rtl"] .history button{text-align:right}
+    html[dir="rtl"] .metric{text-align:right}
+    html[dir="rtl"] .proxy-stat strong{direction:ltr;text-align:left}
+    html[dir="rtl"] #config{direction:rtl;unicode-bidi:plaintext}
+    html[dir="rtl"] input[type=file]::file-selector-button{margin-right:0;margin-left:12px}
+    html[dir="rtl"] .source-badges{justify-content:flex-start}
+    html[dir="rtl"] .status-note,html[dir="rtl"] .panel-note,html[dir="rtl"] .input-hint,html[dir="rtl"] .config-line{text-align:right}
+    input[type=file]{width:100%;border:1px dashed #465775;border-radius:11px;background:rgba(13,21,36,.75);color:var(--muted);padding:12px}
+    input[type=file]::file-selector-button{margin-right:12px;border:0;border-radius:7px;background:var(--surface-3);color:var(--text);padding:7px 10px;font-weight:650;cursor:pointer}
+    .input-hint{margin:7px 0 0;color:var(--muted);font-size:11px}
+    .settings-heading{margin:18px 0 9px;color:#cbd5e1;font-size:12px;font-weight:750}
+    .settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px 12px}
+    .settings-grid label{display:block;color:var(--muted);font-size:11px;font-weight:650}
+    .settings-grid select{margin-top:5px;padding:9px 11px}
+    .checks{display:grid;grid-template-columns:1fr 1fr;gap:9px 15px;margin-top:15px}
+    .checks label{display:flex;align-items:center;gap:8px;margin:0;color:#d7deeb;font-size:12px;cursor:pointer}
+    input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--accent);flex:none}
+    button{border:1px solid #40516d;border-radius:10px;background:#26344b;color:var(--text);padding:9px 13px;font-weight:700;cursor:pointer;transition:filter .15s,transform .15s,border-color .15s}
+    button:hover:not(:disabled),a.btn:hover{filter:brightness(1.12)}
+    button:active:not(:disabled){transform:translateY(1px)}
+    button:disabled{opacity:.5;cursor:wait}
+    button.primary{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;margin-top:18px;border:0;background:linear-gradient(100deg,#8b5cf6,#a78bfa);color:#fff;padding:13px 16px;font-size:14px;box-shadow:0 8px 20px rgba(139,92,246,.2)}
+    button.primary svg{width:17px;height:17px}
+    .config-line{margin:12px 0 0;color:var(--muted);font-size:10px;overflow-wrap:anywhere}
+    .error{margin:12px 0 0;padding:10px 12px;border:1px solid rgba(251,113,133,.25);border-radius:9px;background:rgba(127,29,29,.13);color:#fda4af;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
+    .status-panel{display:flex;flex-direction:column}
+    .status-overview{display:flex;align-items:center;gap:18px;min-height:145px;padding:8px 0 16px}
+    .progress-ring{--value:0%;position:relative;display:grid;place-items:center;width:116px;height:116px;flex:none;border-radius:50%;background:conic-gradient(var(--accent) var(--value),#2a3850 0);box-shadow:0 0 28px rgba(139,92,246,.09)}
+    .progress-ring:before{content:"";position:absolute;inset:8px;border:1px solid rgba(148,165,189,.12);border-radius:50%;background:#151f31}
+    .ring-content{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;line-height:1.2}
+    #percent{font-size:25px;font-weight:850;letter-spacing:-.05em;font-variant-numeric:tabular-nums}
+    .ring-caption{margin-top:5px;color:var(--muted);font-size:9px;font-weight:750;letter-spacing:.1em;text-transform:uppercase}
+    .status-detail{flex:1;min-width:0}
+    .status-stage{font-size:14px;font-weight:750;overflow-wrap:anywhere}
+    .status-elapsed{margin-top:5px;color:var(--muted);font-size:11px}
+    .bar{height:8px;margin:13px 0 9px;overflow:hidden;border-radius:999px;background:#2b3850}
+    .bar span{display:block;width:0;height:100%;border-radius:inherit;background:linear-gradient(90deg,#7c3aed,#b69aff);transition:width .3s ease}
+    .bar span.running{background:linear-gradient(90deg,#8b5cf6,#c4b5fd);box-shadow:0 0 12px rgba(167,139,250,.35)}
+    .status-note{margin:0;color:var(--muted);font-size:10px;line-height:1.65}
+    .status-divider{height:1px;margin:2px 0 14px;background:rgba(148,165,189,.15)}
+    .status-meta{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+    .meta-box{min-width:0;padding:10px 11px;border:1px solid rgba(148,165,189,.14);border-radius:10px;background:rgba(10,16,29,.3)}
+    .meta-box span{display:block;color:var(--muted);font-size:10px}
+    .meta-box strong{display:block;margin-top:3px;color:#e5eaf4;font-size:12px;overflow-wrap:anywhere}
+    .lower-grid{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(320px,.9fr);gap:16px;margin-top:16px;align-items:stretch}
+    .history-panel,.proxy-panel{height:100%}
+    .panel-count{padding:4px 8px;border:1px solid var(--line);border-radius:999px;background:rgba(11,16,32,.45);color:var(--muted);font-size:10px;font-weight:700;white-space:nowrap}
+    .history{display:grid;gap:7px;max-height:300px;overflow:auto;padding-right:2px}
+    .history button{width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;text-align:left;overflow-wrap:anywhere;padding:10px 12px;border:1px solid rgba(148,165,189,.13);background:rgba(10,16,29,.35);font-size:11px;font-weight:550}
+    .history button:after{content:"↗";color:var(--accent-2);font-size:14px;flex:none}
+    .history-empty{padding:20px 12px;border:1px dashed rgba(148,165,189,.2);border-radius:10px;color:var(--muted);text-align:center;font-size:12px}
+    .panel-note{margin:12px 0 0;color:var(--muted);font-size:10px}
+    .proxy-panel{position:static;width:auto;z-index:auto;box-shadow:0 12px 34px rgba(0,0,0,.13);font:inherit}
+    .proxy-panel .rp-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:15px}
+    .proxy-panel .rp-title{font-size:16px;font-weight:780}
+    .proxy-panel .rp-pill{display:inline-flex;align-items:center;padding:4px 8px;border:1px solid rgba(52,211,153,.22);border-radius:999px;background:rgba(6,78,59,.28);color:#6ee7b7;font-size:10px;font-weight:750;white-space:nowrap}
+    .proxy-stats{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+    .proxy-stat{min-width:0;padding:10px 11px;border:1px solid rgba(148,165,189,.14);border-radius:10px;background:rgba(10,16,29,.34)}
+    .proxy-stat span{display:block;color:var(--muted);font-size:10px;line-height:1.4}
+    .proxy-stat strong{display:block;margin-top:5px;color:#edf2fb;font-size:13px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+    .proxy-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+    .proxy-actions button{padding:9px 8px;font-size:11px}
+    .proxy-actions #rp-refresh{background:#26344b}
+    .proxy-actions #rp-next{border-color:transparent;background:#7048df;color:white}
+    .proxy-panel .rp-message{min-height:34px;margin-top:10px;color:var(--muted);font-size:10px;line-height:1.55;overflow-wrap:anywhere}
+    .result-panel{margin-top:16px}
+    .result-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+    .result-heading h2{margin:0;font-size:17px}
+    .result-ready{display:inline-flex;align-items:center;gap:6px;color:var(--green);font-size:11px;font-weight:750}
+    .result-ready:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+    .metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:9px;margin-bottom:14px}
+    .metric{min-width:0;padding:12px;border:1px solid rgba(148,165,189,.15);border-radius:11px;background:rgba(10,16,29,.35);text-align:left}
+    .metric strong{display:block;font-size:19px;font-weight:800;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+    .metric span{display:block;margin-top:3px;color:var(--muted);font-size:10px}
+    .warning{margin:0 0 12px;padding:10px 12px;border:1px solid rgba(251,191,36,.25);border-radius:9px;background:rgba(120,74,8,.12);color:#fcd34d;font-size:11px;white-space:pre-wrap}
+    .actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 15px}
+    .actions button,.actions a.btn{display:inline-flex;align-items:center;gap:7px;padding:8px 11px;border:1px solid #40516d;border-radius:9px;background:#25334a;color:#e5eaf4;text-decoration:none;font-size:11px;font-weight:700}
+    .actions button:first-child{border-color:rgba(167,139,250,.35);background:rgba(139,92,246,.15);color:#d8ccff}
+    .result-subtitle{margin:16px 0 8px;color:#dbe4f3;font-size:12px;font-weight:750}
+    textarea{height:330px;resize:vertical;direction:ltr;text-align:left;white-space:pre-wrap;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}
+    .gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px}
+    .gallery a{display:block;min-width:0;padding:7px;border:1px solid rgba(148,165,189,.14);border-radius:10px;background:rgba(10,16,29,.35);color:var(--muted);text-decoration:none;text-align:center;font-size:10px}
+    .gallery img{display:block;width:100%;height:145px;object-fit:contain;background:#0a101d;border-radius:6px;margin-bottom:6px}
+    .footer{display:flex;justify-content:space-between;gap:12px;margin-top:18px;padding:13px 2px 0;border-top:1px solid rgba(148,165,189,.13);color:#71839e;font-size:10px}
+    .footer strong{color:#9baac0;font-weight:700}
+    @media(max-width:900px){.main-grid{grid-template-columns:1fr}.status-overview{min-height:unset}.lower-grid{grid-template-columns:1fr 1fr}}
+    @media(max-width:650px){.app-shell{padding:15px 13px 28px}.topbar{padding-bottom:15px}.hero{align-items:flex-start;flex-direction:column;padding:22px 2px 17px}.hero-note{white-space:normal}.lower-grid{grid-template-columns:1fr}.source-panel,.status-panel,.history-panel,.proxy-panel,.result-panel{padding:16px}.section-heading{flex-direction:column}.source-badges{justify-content:flex-start}.checks{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.metric:last-child{grid-column:span 2}.status-overview{gap:13px}.progress-ring{width:100px;height:100px}.footer{flex-direction:column}.proxy-stats{grid-template-columns:1fr 1fr}}
+    @media(max-width:390px){.brand-name{font-size:15px}.brand-subtitle{font-size:9px}.health-chip{padding:6px 9px;font-size:10px}.status-overview{align-items:flex-start;flex-direction:column}.progress-ring{width:94px;height:94px}.settings-grid{grid-template-columns:1fr}.header-right{gap:6px}.language-switch button{min-width:30px;padding:5px 7px}}
+  </style>
+</head>
+<body>
+  <main class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="15" rx="3"/><path d="m8 3 2 3M15 3l2 3M3 11h18M10 15l5 2.5-5 2.5z"/></svg>
+        </div>
+        <div>
+          <div class="brand-name">SOCIALIZER</div>
+          <div class="brand-subtitle">Video Content Analyzer</div>
+        </div>
+      </div>
+      <div class="header-right">
+        <div class="language-switch" role="group" aria-label="Language" data-i18n-aria="language">
+          <button type="button" id="lang-en" aria-pressed="true">EN</button>
+          <button type="button" id="lang-fa" aria-pressed="false">FA</button>
+        </div>
+        <span class="health-chip" id="health" data-i18n="connecting">Connecting…</span>
+      </div>
+    </header>
+
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow" data-i18n="eyebrow">CREATOR WORKFLOW · LOCAL ANALYSIS</p>
+        <h1 data-i18n="heroTitle">Analyze any video.</h1>
+        <p data-i18n="heroDescription">Extract frames, transcribe speech and inspect editing patterns — all in one workspace.</p>
+      </div>
+      <div class="hero-note"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v5c0 5 3.4 8.3 8 10 4.6-1.7 8-5 8-10V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg><span data-i18n="heroNote">Private local processing · No external UI services</span></div>
+    </section>
+
+    <div class="main-grid">
+      <section class="panel source-panel">
+        <div class="section-heading">
+          <div><h2><span class="section-index">01</span><span data-i18n="videoSource">Video source</span></h2><p data-i18n="videoSourceDescription">Paste a public video link or upload a file from your device.</p></div>
+          <div class="source-badges" aria-label="Supported platforms"><span class="source-badge instagram">Instagram</span><span class="source-badge youtube">YouTube</span><span class="source-badge shorts">Shorts</span></div>
+        </div>
+        <div class="mode" role="group" aria-label="Video input type" data-i18n-aria="videoInputType">
+          <button id="linkMode" type="button" aria-pressed="true" data-i18n="videoUrl">Video URL</button>
+          <button id="fileMode" type="button" aria-pressed="false" data-i18n="uploadFile">Upload file</button>
+        </div>
+        <div id="linkBox">
+          <label class="field-label" for="url" data-i18n="publicVideoUrl">Public video URL</label>
+          <input id="url" class="ltr" type="url" placeholder="Paste an Instagram, YouTube or Shorts URL…" data-i18n-placeholder="urlPlaceholder" autocomplete="off" spellcheck="false">
+          <p class="input-hint" data-i18n="urlHint">Use a publicly accessible video link. Availability depends on the source platform and its access restrictions.</p>
+        </div>
+        <div id="fileBox" hidden>
+          <label class="field-label" for="video" data-i18n="videoFile">Video file</label>
+          <input type="file" id="video" accept=".mp4,.mov,.m4v,.mkv,.webm,video/*">
+          <p class="input-hint" data-i18n="fileHint">Upload a supported video file from your device.</p>
+        </div>
+
+        <div class="settings-heading" data-i18n="analysisSettings">Analysis settings</div>
+        <div class="settings-grid">
+          <label><span data-i18n="frameCount">Frame count</span><select id="frames"><option>4</option><option>6</option><option>8</option><option selected>12</option><option>16</option></select></label>
+          <label><span data-i18n="frameWidth">Frame width</span><select id="width"><option>256</option><option>384</option><option selected>512</option><option>768</option><option>1024</option></select></label>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="speech" checked><span data-i18n="transcribeSpeech">Transcribe speech</span></label>
+          <label><input type="checkbox" id="images" checked><span data-i18n="extractFrames">Extract frames & Contact Sheet</span></label>
+          <label><input type="checkbox" id="keep"><span data-i18n="keepOriginal">Keep original video in report</span></label>
+          <label><input type="checkbox" id="autocopy" checked><span data-i18n="autoCopy">Try to copy report when complete</span></label>
+        </div>
+        <button class="primary" id="start" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m8 5 12 7-12 7V5Z"/></svg><span data-i18n="startAnalysis">Start analysis</span></button>
+        <p class="config-line" id="config"></p>
+        <p class="error" id="error" hidden></p>
+      </section>
+
+      <section class="panel status-panel">
+        <div class="section-heading"><div><h2><span class="section-index">02</span><span data-i18n="analysisStatus">Analysis status</span></h2><p data-i18n="statusDescription">Live processing stage and progress.</p></div><span class="panel-count" data-i18n="liveStatus">LIVE STATUS</span></div>
+        <div class="status-overview">
+          <div class="progress-ring" id="progressRing" aria-label="Analysis progress"><div class="ring-content"><strong id="percent" dir="ltr">0%</strong><span class="ring-caption" data-i18n="complete">Complete</span></div></div>
+          <div class="status-detail">
+            <div class="status-stage" id="stage" data-i18n="ready">Ready to analyze</div>
+            <div class="status-elapsed" id="elapsed" data-i18n="elapsedPlaceholder">Elapsed time: —</div>
+            <div class="bar"><span id="bar"></span></div>
+            <p class="status-note" data-i18n="progressNote">Progress reflects processing milestones, not estimated time remaining. Downloads and Whisper may remain on one stage for a while.</p>
+          </div>
+        </div>
+        <div class="status-divider"></div>
+        <div class="status-meta">
+          <div class="meta-box"><span data-i18n="processingEngine">Processing engine</span><strong>Local · Whisper</strong></div>
+          <div class="meta-box"><span data-i18n="network">Network</span><strong>SOCKS5 / TCP</strong></div>
+          <div class="meta-box"><span data-i18n="reportStorage">Report storage</span><strong data-i18n="localHdd">Local HDD</strong></div>
+          <div class="meta-box"><span data-i18n="recentHistory">Recent history</span><strong data-i18n="upTo100">Up to 100 reports</strong></div>
+        </div>
+      </section>
+    </div>
+
+    <div class="lower-grid">
+      <section class="panel history-panel">
+        <div class="section-heading"><div><h2><span class="section-index">03</span><span data-i18n="recentReports">Recent reports</span></h2><p data-i18n="historyDescription">Open a previous analysis to review its report and files.</p></div><span class="panel-count" data-i18n="latest100">LATEST 100</span></div>
+        <div class="history" id="history"><div class="history-empty" data-i18n="loadingHistory">Loading report history…</div></div>
+        <p class="panel-note" data-i18n="historyNote">Reports are stored on the project HDD. This version does not automatically delete old reports.</p>
+      </section>
+
+      <section class="panel proxy-panel" id="reel-proxy-panel" aria-live="polite">
+        <div class="rp-head">
+          <div><div class="rp-title" data-i18n="networkProxy">Network & Proxy</div><p class="section-heading" style="display:block;margin:4px 0 0;color:var(--muted);font-size:11px" data-i18n="proxyDescription">SOCKS5 candidate selection and connection checks.</p></div>
+          <span class="rp-pill" id="rp-protocol">SOCKS5/TCP</span>
+        </div>
+        <div class="proxy-stats">
+          <div class="proxy-stat"><span data-i18n="receivedCandidates">Received candidates</span><strong id="rp-count" data-i18n="loading">Loading…</strong></div>
+          <div class="proxy-stat"><span data-i18n="proxyHealth">Tested / verified / failed / untested</span><strong id="rp-health">—</strong></div>
+          <div class="proxy-stat"><span data-i18n="currentProxy">Current proxy</span><strong id="rp-current" data-i18n="notSelected">Not selected</strong></div>
+          <div class="proxy-stat"><span data-i18n="selectionMode">Selection mode</span><strong id="rp-mode" data-i18n="unselected">unselected</strong></div>
+          <div class="proxy-stat"><span data-i18n="batchProgress">Batch progress</span><strong id="rp-batch">—</strong></div>
+          <div class="proxy-stat"><span data-i18n="lastTargetTest">Last target test</span><strong id="rp-target">—</strong></div>
+        </div>
+        <div class="proxy-actions">
+          <button type="button" id="rp-refresh" data-i18n="refreshList">Refresh list</button>
+          <button type="button" id="rp-next" data-i18n="nextProxy">Next proxy</button>
+        </div>
+        <div class="rp-message" id="rp-message" data-i18n="proxyInitialMessage">Next Proxy tests up to 20 never-tested SOCKS5 candidates with 4 workers. The first verified HTTPS response wins; Instagram is not contacted during proxy tests.</div>
+      </section>
+    </div>
+
+    <section class="panel result-panel" id="result" hidden>
+      <div class="result-heading"><h2 data-i18n="analysisReport">Analysis report</h2><span class="result-ready" id="copyState" data-i18n="reportReady">Ready</span></div>
+      <div id="metrics" class="metrics"></div>
+      <p class="warning" id="warning" hidden></p>
+      <div class="result-subtitle" data-i18n="reportActions">Report actions</div>
+      <div class="actions" id="actions"></div>
+      <p class="panel-note" data-i18n="reportNote">For review in ChatGPT, share the Markdown report and Contact Sheet separately. The ZIP is an archive and does not contain the original video.</p>
+      <div class="result-subtitle" data-i18n="fullReport">Full analysis report</div>
+      <textarea id="report" readonly aria-label="Analysis report" data-i18n-aria="analysisReport"></textarea>
+      <div class="result-subtitle" data-i18n="framesGallery">Extracted frames gallery</div>
+      <div class="gallery" id="gallery"></div>
+    </section>
+
+    <footer class="footer"><span><strong>SOCIALIZER</strong> · <span data-i18n="footerProduct">Video Content Analyzer</span></span><span data-i18n="footerNote">Local processing · No OpenAI API · No external UI assets</span></footer>
+  </main>
+
+  <script>
+    const $=id=>document.getElementById(id);
+    const I18N={
+      en:{connecting:'Connecting…',loading:'Loading…',errorPrefix:'Error: ',elapsedPlaceholder:'Elapsed time: —',localOnline:'LOCAL · ONLINE',offline:'OFFLINE',eyebrow:'CREATOR WORKFLOW · LOCAL ANALYSIS',heroTitle:'Analyze any video.',heroDescription:'Extract frames, transcribe speech and inspect editing patterns — all in one workspace.',heroNote:'Private local processing · No external UI services',videoSource:'Video source',videoSourceDescription:'Paste a public video link or upload a file from your device.',videoInputType:'Video input type',videoUrl:'Video URL',uploadFile:'Upload file',publicVideoUrl:'Public video URL',urlPlaceholder:'Paste an Instagram, YouTube or Shorts URL…',urlHint:'Use a publicly accessible video link. Availability depends on the source platform and its access restrictions.',videoFile:'Video file',fileHint:'Upload a supported video file from your device.',analysisSettings:'Analysis settings',frameCount:'Frame count',frameWidth:'Frame width',transcribeSpeech:'Transcribe speech',extractFrames:'Extract frames & Contact Sheet',keepOriginal:'Keep original video in report',autoCopy:'Try to copy report when complete',startAnalysis:'Start analysis',analysisStatus:'Analysis status',statusDescription:'Live processing stage and progress.',liveStatus:'LIVE STATUS',complete:'Complete',ready:'Ready to analyze',progressNote:'Progress reflects processing milestones, not estimated time remaining. Downloads and Whisper may remain on one stage for a while.',processingEngine:'Processing engine',network:'Network',reportStorage:'Report storage',localHdd:'Local HDD',recentHistory:'Recent history',upTo100:'Up to 100 reports',recentReports:'Recent reports',historyDescription:'Open a previous analysis to review its report and files.',latest100:'LATEST 100',loadingHistory:'Loading report history…',historyNote:'Reports are stored on the project HDD. This version does not automatically delete old reports.',networkProxy:'Network & Proxy',proxyDescription:'SOCKS5 candidate selection and connection checks.',receivedCandidates:'Received candidates',proxyHealth:'Tested / verified / failed / untested',currentProxy:'Current proxy',notSelected:'Not selected',selectionMode:'Selection mode',batchProgress:'Batch progress',lastTargetTest:'Last target test',refreshList:'Refresh list',nextProxy:'Next proxy',proxyInitialMessage:'Next Proxy tests up to 20 never-tested SOCKS5 candidates with 4 workers. The first verified HTTPS response wins; Instagram is not contacted during proxy tests.',analysisReport:'Analysis report',reportReady:'Ready',reportActions:'Report actions',reportNote:'For review in ChatGPT, share the Markdown report and Contact Sheet separately. The ZIP is an archive and does not contain the original video.',fullReport:'Full analysis report',framesGallery:'Extracted frames gallery',footerProduct:'Video Content Analyzer',footerNote:'Local processing · No OpenAI API · No external UI assets',language:'Language',elapsed:'Elapsed time: {n} sec',elapsedFa:'زمان سپری‌شده: {n} ثانیه',starting:'Starting request',uploading:'Uploading file to HDD',enterUrl:'Enter a video URL',chooseFile:'Choose a video file',fileTooLarge:'File exceeds the upload limit',panelConnection:'Panel connection: ',noReports:'No reports yet. Your completed analyses will appear here.',reportCopied:'Report copied',copyReport:'Copy report',textSelected:'Text selected; press Ctrl+C',copyManually:'Use Copy Report to copy manually',reportUnavailable:'Report unavailable',duration:'Duration (s)',size:'Size (MB)',shots:'Shots',transitions:'Transitions',languageMetric:'Language',downloadMd:'Download MD',downloadJson:'Download JSON',transcriptTxt:'Transcript TXT',subtitlesSrt:'Subtitles SRT',contactSheet:'Contact Sheet',analysisZip:'Analysis ZIP',originalVideo:'Original video',frameAlt:'Frame',localConfig:'Whisper: {model} / {device} | SOCKS5/TCP: {proxy} | Max {duration} sec, {size} MB',on:'ON',off:'OFF',localConfigFa:'Whisper: {model} / {device} | SOCKS5/TCP: {proxy} | حداکثر {duration} ثانیه، {size} مگابایت',unselected:'unselected',manual:'manual',automatic:'automatic',refreshingProxy:'Refreshing GitHub SOCKS5 lists. No proxy tests or Instagram requests are sent…',proxyRefreshed:'Proxy list refreshed.',proxyRefreshNoUpdate:'No new list was loaded; existing cached list was retained.',selectingProxy:'Taking up to 20 never-tested proxies. Four workers are probing different HTTPS destinations; the first verified response wins…',proxySelectionFinished:'Proxy selection finished.',proxyFailed:'Proxy selection failed.',proxyStatusUnavailable:'Proxy status unavailable.',requestFailed:'Request failed: ',queued:'Queued',retrievingVideo:'Retrieving video (proxy checks / download if needed)',savingReport:'Saving report, frames and ZIP',reportReadyStage:'Report ready'},
+      fa:{connecting:'در حال اتصال…',loading:'در حال بارگذاری…',errorPrefix:'خطا: ',elapsedPlaceholder:'زمان سپری‌شده: —',localOnline:'محلی · آنلاین',offline:'آفلاین',eyebrow:'جریان کاری تولیدکننده محتوا · تحلیل محلی',heroTitle:'هر ویدئویی را تحلیل کن.',heroDescription:'استخراج فریم، تبدیل گفتار به متن و بررسی الگوهای تدوین؛ همه در یک محیط کاری.',heroNote:'پردازش خصوصی و محلی · بدون سرویس رابط کاربری خارجی',videoSource:'منبع ویدئو',videoSourceDescription:'لینک عمومی ویدئو را وارد کن یا فایلی از دستگاهت بارگذاری کن.',videoInputType:'نوع ورودی ویدئو',videoUrl:'لینک ویدئو',uploadFile:'بارگذاری فایل',publicVideoUrl:'لینک عمومی ویدئو',urlPlaceholder:'لینک اینستاگرام، یوتیوب یا شورتس را وارد کن…',urlHint:'از لینک عمومی و قابل دسترس استفاده کن. امکان دریافت به محدودیت‌های پلتفرم مبدأ بستگی دارد.',videoFile:'فایل ویدئو',fileHint:'یک فایل ویدئویی با فرمت پشتیبانی‌شده بارگذاری کن.',analysisSettings:'تنظیمات تحلیل',frameCount:'تعداد فریم',frameWidth:'عرض فریم',transcribeSpeech:'تبدیل گفتار به متن',extractFrames:'استخراج فریم‌ها و Contact Sheet',keepOriginal:'نگهداری ویدئوی اصلی در گزارش',autoCopy:'تلاش برای کپی گزارش پس از اتمام',startAnalysis:'شروع تحلیل',analysisStatus:'وضعیت تحلیل',statusDescription:'نمای زنده مرحله پردازش و میزان پیشرفت.',liveStatus:'وضعیت زنده',complete:'تکمیل‌شده',ready:'آماده تحلیل',progressNote:'درصد پیشرفت نشان‌دهنده مراحل پردازش است، نه زمان باقی‌مانده. دانلود و Whisper ممکن است مدتی در یک مرحله بمانند.',processingEngine:'موتور پردازش',network:'شبکه',reportStorage:'محل ذخیره گزارش',localHdd:'هارد دیسک محلی',recentHistory:'تاریخچه اخیر',upTo100:'تا ۱۰۰ گزارش',recentReports:'گزارش‌های اخیر',historyDescription:'برای مشاهده گزارش و فایل‌ها، یکی از تحلیل‌های قبلی را باز کن.',latest100:'۱۰۰ گزارش اخیر',loadingHistory:'در حال بارگذاری تاریخچه گزارش‌ها…',historyNote:'گزارش‌ها روی هارد دیسک پروژه ذخیره می‌شوند. در این نسخه گزارش‌های قدیمی به‌صورت خودکار حذف نمی‌شوند.',networkProxy:'شبکه و پروکسی',proxyDescription:'انتخاب پروکسی SOCKS5 و بررسی اتصال.',receivedCandidates:'پروکسی‌های دریافت‌شده',proxyHealth:'تست‌شده / تأییدشده / ناموفق / تست‌نشده',currentProxy:'پروکسی فعلی',notSelected:'انتخاب نشده',selectionMode:'حالت انتخاب',batchProgress:'پیشرفت دسته‌ای',lastTargetTest:'آخرین مقصد آزمایش',refreshList:'به‌روزرسانی فهرست',nextProxy:'پروکسی بعدی',proxyInitialMessage:'با زدن «پروکسی بعدی»، حداکثر ۲۰ پروکسی SOCKS5 تست‌نشده با ۴ Worker آزمایش می‌شوند. اولین پاسخ HTTPS معتبر برنده است؛ در این مرحله درخواستی به اینستاگرام ارسال نمی‌شود.',analysisReport:'گزارش تحلیل',reportReady:'آماده',reportActions:'عملیات گزارش',reportNote:'برای بررسی در ChatGPT، گزارش Markdown و Contact Sheet را جداگانه ارسال کن. فایل ZIP برای آرشیو است و ویدئوی اصلی را شامل نمی‌شود.',fullReport:'متن کامل گزارش تحلیل',framesGallery:'گالری فریم‌های استخراج‌شده',footerProduct:'تحلیل‌گر محتوای ویدئویی',footerNote:'پردازش محلی · بدون OpenAI API · بدون فایل رابط کاربری خارجی',language:'زبان',elapsed:'زمان سپری‌شده: {n} ثانیه',elapsedFa:'زمان سپری‌شده: {n} ثانیه',starting:'در حال شروع درخواست',uploading:'در حال انتقال فایل به هارد دیسک',enterUrl:'لینک ویدئو را وارد کن',chooseFile:'یک فایل ویدئویی انتخاب کن',fileTooLarge:'حجم فایل از محدودیت بارگذاری بیشتر است',panelConnection:'ارتباط با پنل: ',noReports:'هنوز گزارشی وجود ندارد. تحلیل‌های تکمیل‌شده در این قسمت نمایش داده می‌شوند.',reportCopied:'گزارش کپی شد',copyReport:'کپی گزارش',textSelected:'متن انتخاب شد؛ Ctrl+C را بزن',copyManually:'برای کپی دستی از دکمه کپی گزارش استفاده کن',reportUnavailable:'گزارش در دسترس نیست',duration:'مدت (ثانیه)',size:'حجم (مگابایت)',shots:'تعداد شات',transitions:'تعداد ترنزیشن',languageMetric:'زبان',downloadMd:'دانلود MD',downloadJson:'دانلود JSON',transcriptTxt:'متن گفتار TXT',subtitlesSrt:'زیرنویس SRT',contactSheet:'Contact Sheet',analysisZip:'فایل ZIP تحلیل',originalVideo:'ویدئوی اصلی',frameAlt:'فریم',localConfig:'Whisper: {model} / {device} | SOCKS5/TCP: {proxy} | حداکثر {duration} ثانیه، {size} مگابایت',on:'روشن',off:'خاموش',localConfigFa:'Whisper: {model} / {device} | SOCKS5/TCP: {proxy} | حداکثر {duration} ثانیه، {size} مگابایت',unselected:'انتخاب‌نشده',manual:'دستی',automatic:'خودکار',refreshingProxy:'در حال دریافت فهرست‌های GitHub SOCKS5؛ هیچ پروکسی یا اینستاگرامی آزمایش نمی‌شود…',proxyRefreshed:'فهرست پروکسی‌ها به‌روزرسانی شد.',proxyRefreshNoUpdate:'فهرست جدیدی دریافت نشد؛ فهرست ذخیره‌شده قبلی حفظ شد.',selectingProxy:'در حال آزمایش حداکثر ۲۰ پروکسی تست‌نشده با ۴ Worker؛ اولین پاسخ HTTPS معتبر انتخاب می‌شود…',proxySelectionFinished:'فرایند انتخاب پروکسی پایان یافت.',proxyFailed:'انتخاب پروکسی ناموفق بود.',proxyStatusUnavailable:'وضعیت پروکسی در دسترس نیست.',requestFailed:'درخواست ناموفق بود: ',queued:'در صف',retrievingVideo:'دریافت ویدئو (بررسی پروکسی / دانلود در صورت نیاز)',savingReport:'ذخیره گزارش، فریم‌ها و فایل ZIP',reportReadyStage:'گزارش آماده است'}
+    };
+    let lang='en',mode='link',busy=false,current=null,pollTimer=null,renderSeq=0,maxUpload=150,lastProgress=null,lastSettings=null,lastProxyData=null,lastProxyMessageKey='proxyInitialMessage',lastProxyMessageRaw='',lastHistory=null,lastResultJob=null,healthState='connecting';
+    const headers={'X-Reel-UI':'1'};
+    function t(key){return (I18N[lang]&&I18N[lang][key])||I18N.en[key]||key}
+    function applyLanguage(next){
+      lang=next==='fa'?'fa':'en';
+      document.documentElement.lang=lang==='fa'?'fa':'en';
+      document.documentElement.dir=lang==='fa'?'rtl':'ltr';
+      document.title=lang==='fa'?'SOCIALIZER — تحلیل‌گر محتوای ویدئویی':'SOCIALIZER — Video Content Analyzer';
+      document.querySelectorAll('[data-i18n]').forEach(el=>{el.textContent=t(el.dataset.i18n)});
+      document.querySelectorAll('[data-i18n-placeholder]').forEach(el=>{el.placeholder=t(el.dataset.i18nPlaceholder)});
+      document.querySelectorAll('[data-i18n-aria]').forEach(el=>{el.setAttribute('aria-label',t(el.dataset.i18nAria))});
+      $('lang-en').setAttribute('aria-pressed',String(lang==='en'));
+      $('lang-fa').setAttribute('aria-pressed',String(lang==='fa'));
+      try{localStorage.setItem('socializer-language',lang)}catch{}
+      $('health').textContent=t(healthState);
+      if(lastProgress)progress(lastProgress);
+      if(lastSettings)renderConfig(lastSettings);
+      if(lastHistory!==null)renderHistory(lastHistory);
+      if(lastProxyData)renderProxy(lastProxyData);
+      if(lastResultJob)showResult(lastResultJob,false).catch(()=>{});
+      if(lastProxyMessageRaw)$('rp-message').textContent=lang==='fa'?t('proxySelectionFinished')+'\n'+lastProxyMessageRaw:lastProxyMessageRaw;
+      else if(lastProxyMessageKey)$('rp-message').textContent=t(lastProxyMessageKey);
+    }
+    $('lang-en').addEventListener('click',()=>applyLanguage('en'));
+    $('lang-fa').addEventListener('click',()=>applyLanguage('fa'));
+    try{lang=localStorage.getItem('socializer-language')==='fa'?'fa':'en'}catch{lang='en'}
+    async function api(url,opts={}){const r=await fetch(url,opts);let data;try{data=await r.json()}catch{throw new Error('HTTP '+r.status)}if(!r.ok)throw new Error(data.error||'HTTP '+r.status);return data}
+    function showError(s){$('error').hidden=!s;$('error').textContent=s?(t('errorPrefix')+s):''}
+    function modeTo(m){mode=m;$('linkBox').hidden=m!=='link';$('fileBox').hidden=m!=='file';$('linkMode').setAttribute('aria-pressed',String(m==='link'));$('fileMode').setAttribute('aria-pressed',String(m==='file'))}
+    $('linkMode').onclick=()=>modeTo('link');$('fileMode').onclick=()=>modeTo('file');
+    function setBusy(v){busy=v;$('start').disabled=v;$('bar').classList.toggle('running',v)}
+    function localizeStage(message){const map={Queued:'queued','Retrieving video (proxy checks / download if needed)':'retrievingVideo','Saving report, frames and ZIP':'savingReport','Report ready':'reportReadyStage',[I18N.en.starting]:'starting',[I18N.fa.starting]:'starting',[I18N.en.uploading]:'uploading',[I18N.fa.uploading]:'uploading'};return map[message]?t(map[message]):(message||t('ready'))}
+    function progress(j){lastProgress=j;const pct=Math.max(0,Math.min(100,Number(j.progress)||0));$('stage').textContent=localizeStage(j.message);$('percent').textContent=pct+'%';$('bar').style.width=pct+'%';$('progressRing').style.setProperty('--value',pct+'%');$('elapsed').textContent=(lang==='fa'?t('elapsedFa'):t('elapsed')).replace('{n}',Math.round(j.elapsed_s||0))}
+    function renderConfig(s){lastSettings=s;const proxy=s.proxy_rotation?t('on'):t('off');$('config').textContent=lang==='fa'?t('localConfigFa').replace('{model}',s.whisper_model).replace('{device}',s.device).replace('{proxy}',proxy).replace('{duration}',s.max_duration_s).replace('{size}',s.max_upload_mb):t('localConfig').replace('{model}',s.whisper_model).replace('{device}',s.device).replace('{proxy}',proxy).replace('{duration}',s.max_duration_s).replace('{size}',s.max_upload_mb)}
+    function renderProxy(data){lastProxyData=data;$('rp-count').textContent=String(data.candidate_count ?? 0);$('rp-health').textContent=(data.tested_count??0)+' / '+(data.verified_count??0)+' / '+(data.failed_count??0)+' / '+(data.untested_count??0);$('rp-current').textContent=data.current_proxy||t('notSelected');const selection=data.selection_mode||'unselected';$('rp-mode').textContent=t(selection==='manual'?'manual':selection==='auto'?'automatic':'unselected');$('rp-protocol').textContent=data.protocol||'SOCKS5/TCP';const batch=data.active_batch||data.last_batch;$('rp-batch').textContent=batch?(batch.started_count+'/'+batch.candidate_count+' · '+(batch.status||'—')):'—';const last=data.last_target_test;$('rp-target').textContent=last?(last.target+' · '+(last.http_status??'no HTTP')):'—'}
+    function fileUrl(id,name,inline=false){return '/api/files/'+encodeURIComponent(id)+'/'+name.split('/').map(encodeURIComponent).join('/')+(inline?'?inline=1':'')}
+    async function copyReport(auto=false){let s=$('report').value;if(!s)return;try{await navigator.clipboard.writeText(s);$('copyState').textContent=t('reportCopied');return}catch{}if(!auto){$('report').focus();$('report').select();try{if(document.execCommand('copy')){$('copyState').textContent=t('reportCopied');return}}catch{}$('copyState').textContent=t('textSelected')}else $('copyState').textContent=t('copyManually')}
+    async function showResult(j,auto=false){lastResultJob=j;const seq=++renderSeq;const response=await fetch(fileUrl(j.id,'report.md',true));if(!response.ok)throw new Error(t('reportUnavailable'));const report=await response.text();if(seq!==renderSeq)return;$('result').hidden=false;$('report').value=report;$('copyState').textContent=t('reportReady');$('warning').hidden=!j.warning;$('warning').textContent=j.warning||'';$('metrics').replaceChildren();for(const [label,value] of [[t('duration'),j.summary?.duration_s],[t('size'),j.summary?.size_mb],[t('shots'),j.summary?.shots],[t('transitions'),j.summary?.transitions],[t('languageMetric'),j.summary?.language]]){let el=document.createElement('div');el.className='metric';let st=document.createElement('strong');st.textContent=value??'—';let caption=document.createElement('span');caption.textContent=label;el.append(st,caption);$('metrics').append(el)}$('actions').replaceChildren();let c=document.createElement('button');c.type='button';c.textContent=t('copyReport');c.onclick=()=>copyReport();$('actions').append(c);for(const [name,label] of [['report.md',t('downloadMd')],['report.json',t('downloadJson')],['transcript.txt',t('transcriptTxt')],['transcript.srt',t('subtitlesSrt')],['contact_sheet.jpg',t('contactSheet')],['analysis.zip',t('analysisZip')],...(j.files||[]).filter(n=>n.startsWith('video.')).map(n=>[n,t('originalVideo')])]){if(!(j.files||[]).includes(name))continue;let a=document.createElement('a');a.className='btn';a.href=fileUrl(j.id,name);a.textContent=label;$('actions').append(a)}$('gallery').replaceChildren();for(const f of j.frames||[]){const a=document.createElement('a');a.href=fileUrl(j.id,f.file);const im=document.createElement('img');im.loading='lazy';im.src=fileUrl(j.id,f.file,true);im.alt=t('frameAlt')+' '+f.index;a.append(im,document.createTextNode('#'+f.index+' · '+f.time_s+'s'));$('gallery').append(a)}if(auto&&$('autocopy').checked)await copyReport(true)}
+    function renderHistory(entries){lastHistory=entries||[];$('history').replaceChildren();if(!entries||!entries.length){let empty=document.createElement('div');empty.className='history-empty';empty.textContent=t('noReports');$('history').append(empty);return}for(const j of entries){let b=document.createElement('button');b.type='button';const dateLocale=lang==='fa'?'fa-IR':'en-US';b.textContent=(j.summary?.username?'@'+j.summary.username:j.summary?.shortcode||j.source)+' · '+new Date(j.created_at).toLocaleString(dateLocale);b.onclick=()=>showResult(j).catch(e=>showError(e.message));$('history').append(b)}}
+    async function loadHistory(){let entries=await api('/api/history');renderHistory(entries)}
+    async function follow(id){clearTimeout(pollTimer);current=id;setBusy(true);try{const j=await api('/api/jobs/'+id);if(current!==id)return;progress(j);if(j.status==='running'){pollTimer=setTimeout(()=>follow(id),1000);return}setBusy(false);if(j.status==='done'){try{await showResult(j,true);await loadHistory()}catch(e){showError(e.message)}}else showError(j.message);current=null}catch(e){if(current!==id)return;showError(t('panelConnection')+e.message);pollTimer=setTimeout(()=>follow(id),3000)}}
+    $('start').onclick=async()=>{if(busy)return;showError('');setBusy(true);$('result').hidden=true;++renderSeq;progress({message:t('starting'),progress:0});try{let data={max_frames:+$('frames').value,frame_width:+$('width').value,transcribe:$('speech').checked,include_frames:$('images').checked,keep_video:$('keep').checked};if(mode==='link'){data.url=$('url').value.trim();if(!data.url)throw new Error(t('enterUrl'))}else{const f=$('video').files[0];if(!f)throw new Error(t('chooseFile'));if(f.size>maxUpload*1024*1024)throw new Error(t('fileTooLarge'));$('stage').textContent=t('uploading');const u=await api('/api/upload?filename='+encodeURIComponent(f.name),{method:'POST',headers:{...headers,'Content-Type':'application/octet-stream'},body:f});data.video_file=u.video_file}const j=await api('/api/jobs',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(data)});follow(j.id)}catch(e){setBusy(false);showError(e.message);try{const s=await api('/api/status');if(s.active)follow(s.active.id)}catch{}}};
+    async function boot(){try{const s=await api('/api/status');healthState='localOnline';$('health').textContent=t(healthState);$('health').style.color='var(--green)';maxUpload=s.max_upload_mb;renderConfig(s);await loadHistory();if(s.active)follow(s.active.id)}catch(e){healthState='offline';$('health').textContent=t(healthState);$('health').style.color='var(--red)';showError(e.message)}}
+    applyLanguage(lang);boot();
+  </script>
+  <script>
+    (function(){
+      const panel=document.getElementById('reel-proxy-panel');
+      if(!panel || panel.dataset.bound==='1') return;
+      panel.dataset.bound='1';
+      const $=id=>document.getElementById(id);
+      const refreshButton=$('rp-refresh'), nextButton=$('rp-next'), message=$('rp-message');
+      let proxyBusy=false,pollHandle=null;
+      async function getStatus(){const response=await fetch('/api/proxies',{headers:{'Accept':'application/json'}});const data=await response.json();if(!response.ok)throw new Error(data.error||'Could not read proxy status');renderProxy(data);return data}
+      async function post(path){const response=await fetch(path,{method:'POST',headers:{'X-Reel-UI':'1','Accept':'application/json'}});const data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(data.error||data.message||(t('requestFailed')+response.status));return data}
+      function setProxyBusy(value){proxyBusy=value;refreshButton.disabled=value;nextButton.disabled=value}
+      async function refreshList(){if(proxyBusy)return;setProxyBusy(true);lastProxyMessageRaw='';lastProxyMessageKey='refreshingProxy';message.textContent=t(lastProxyMessageKey);try{const data=await post('/api/proxies/refresh');await getStatus();lastProxyMessageKey=data.updated?'proxyRefreshed':'proxyRefreshNoUpdate';message.textContent=t(lastProxyMessageKey)}catch(error){lastProxyMessageKey='';lastProxyMessageRaw=error.message||t('proxyFailed');message.textContent=lastProxyMessageRaw}finally{setProxyBusy(false)}}
+      async function nextProxy(){if(proxyBusy)return;setProxyBusy(true);lastProxyMessageRaw='';lastProxyMessageKey='selectingProxy';message.textContent=t(lastProxyMessageKey);pollHandle=window.setInterval(()=>getStatus().catch(()=>{}),700);try{const data=await post('/api/proxies/next');await getStatus();lastProxyMessageRaw=data.message||'';lastProxyMessageKey=lastProxyMessageRaw?'':'proxySelectionFinished';message.textContent=lastProxyMessageRaw?(lang==='fa'?t('proxySelectionFinished')+'\n'+lastProxyMessageRaw:lastProxyMessageRaw):t(lastProxyMessageKey)}catch(error){lastProxyMessageKey='';lastProxyMessageRaw=error.message||t('proxyFailed');message.textContent=lastProxyMessageRaw}finally{if(pollHandle!==null)window.clearInterval(pollHandle);pollHandle=null;setProxyBusy(false)}}
+      refreshButton.addEventListener('click',refreshList);nextButton.addEventListener('click',nextProxy);
+      getStatus().catch(error=>{lastProxyMessageKey='';lastProxyMessageRaw=error.message||t('proxyStatusUnavailable');message.textContent=lastProxyMessageRaw});
+      window.setInterval(()=>{if(!proxyBusy)getStatus().catch(()=>{});},10000);
+    })();
+  </script>
+</body>
+</html>
