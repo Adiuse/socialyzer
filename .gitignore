@@ -51,3 +51,6 @@ build/
 .run.lock
 
 .instalyzer-mcp.lock
+
+# Private Instagram account state (including sessions)
+instagram_accounts/

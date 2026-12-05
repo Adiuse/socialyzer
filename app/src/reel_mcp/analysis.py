@@ -79,6 +79,8 @@ def _extract_frames(path: Path, picks: list[tuple[float, int | None]], width: in
 def _access(media: ReelMedia) -> str:
     if media.source == "instagram_public":
         return "public Instagram reel (anonymous, no login)"
+    if media.source == "instagram_account":
+        return "Instagram video (user-authorized connected account)"
     return "user-supplied video file"
 
 

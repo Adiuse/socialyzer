@@ -27,21 +27,27 @@ def test_public_fetch_is_anonymous(settings, tmp_path):
     assert opts["usenetrc"] is False and opts["username"] is None and opts["password"] is None
 
 
-def test_login_wall_maps_to_not_public(settings, monkeypatch):
+@pytest.mark.parametrize("message, expected", [
+    ("ERROR: [Instagram] X: Requested content is not available, rate-limit reached or "
+     "login required. Use --cookies-from-browser or --cookies for the authentication.", "rate_limited"),
+    ("Login required to view this content", "login_required"),
+    ("HTTP Error 429: Too Many Requests", "rate_limited"),
+])
+def test_public_access_failure_preserves_v2_classification(settings, monkeypatch, message, expected):
     class FakeYDL:
         def __init__(self, opts): ...
         def __enter__(self): return self
         def __exit__(self, *a): ...
         def extract_info(self, url, download):
-            raise RuntimeError("ERROR: [Instagram] X: Requested content is not available, rate-limit reached or "
-                               "login required. Use --cookies-from-browser or --cookies for the authentication.")
+            raise RuntimeError(message)
 
     import yt_dlp
     monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
     with pytest.raises(ReelError) as exc:
         instagram_public.fetch_public_reel(REF, settings)
-    assert exc.value.code == "not_public"
-    assert "cookies" not in exc.value.message.lower()
+    assert exc.value.code == expected
+    assert "cookies-from-browser" not in exc.value.message.lower()
+    assert "video_file" in exc.value.hint
     assert not (settings.cache_dir / REF.shortcode).exists()  # nothing left behind
 
 
