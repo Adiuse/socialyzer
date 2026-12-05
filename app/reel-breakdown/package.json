@@ -1,0 +1,42 @@
+{
+  "name": "reel-breakdown",
+  "type": "module",
+  "engines": {
+    "node": ">=22.22.2"
+  },
+  "version": "1.0.0",
+  "description": "MCP App (mcp-use v2) that renders interactive edit breakdowns of public Instagram Reels in ChatGPT and Claude",
+  "author": "Hemanth",
+  "license": "MIT",
+  "homepage": "https://github.com/Hemanth-hexo/instagram-reel-mcp/tree/main/reel-breakdown",
+  "keywords": [
+    "mcp",
+    "mcp-app",
+    "mcp-use",
+    "instagram",
+    "reels",
+    "video-analysis",
+    "chatgpt",
+    "claude"
+  ],
+  "scripts": {
+    "build": "mcp-use build",
+    "dev": "mcp-use dev",
+    "start": "mcp-use start",
+    "deploy": "mcp-use deploy",
+    "typecheck": "mcp-use typecheck"
+  },
+  "dependencies": {
+    "mcp-use": "2.11.2",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@mcp-use/client": "^2.4.5",
+    "@types/node": "^22.20.0",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "typescript": "^7.0.2"
+  }
+}

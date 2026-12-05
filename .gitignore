@@ -42,3 +42,12 @@ build/
 .vscode/
 .idea/
 .DS_Store
+
+# Local backups and runtime locks
+*.bak
+*.bak-*
+*.pre-*
+*.before-*
+.run.lock
+
+.instalyzer-mcp.lock
