@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio, json, logging, math, os, re, shutil, threading, time, uuid, zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from reel_mcp.providers.user_file import new_upload_path
 from reel_mcp.urls import parse_media_url
 from reel_mcp import analysis, media as mx, proxy_pool
 from reel_mcp.instagram_accounts import InstagramAccounts
+from reel_mcp.instagram_browser import InstagramBrowserLogin
 
 ROOT = Path(os.environ['MCP_ROOT']).resolve()
 PORT = 8767
@@ -27,6 +29,7 @@ REPORTS.mkdir(mode=0o700, parents=True, exist_ok=True)
 SETTINGS = replace(load_settings(), meta_access_token=None)
 SETTINGS.ensure_dirs()
 INSTAGRAM = InstagramAccounts(ROOT / 'data' / 'instagram_accounts', proxy_data_dir=SETTINGS.data_dir)
+INSTAGRAM_BROWSER = InstagramBrowserLogin(INSTAGRAM)
 UI = Path(__file__).resolve().parent
 LOG = logging.getLogger('reel_ui')
 LOCK = threading.RLock()
@@ -269,13 +272,14 @@ async def instagram_request(request):
         if type(refresh) is not bool: raise ValueError('Invalid refresh value')
         if operation=='accounts' and request.method=='GET' and account_id is None:
             result=await asyncio.to_thread(INSTAGRAM.accounts)
-        elif operation=='connect' and request.method=='POST' and account_id is None:
-            result=await asyncio.to_thread(INSTAGRAM.connect,data.get('username'),data.get('password'))
-        elif operation=='two-factor' and request.method=='POST' and account_id is None:
-            result=await asyncio.to_thread(INSTAGRAM.verify_two_factor,data.get('token'),data.get('code'))
-        elif operation=='cancel' and request.method=='POST' and account_id is None:
-            await asyncio.to_thread(INSTAGRAM.cancel,data.get('token'))
-            result={'ok':True}
+        elif operation=='browser-status' and request.method=='GET' and account_id is None:
+            result=await INSTAGRAM_BROWSER.status()
+        elif operation=='browser-start' and request.method=='POST' and account_id is None and not data:
+            result=await INSTAGRAM_BROWSER.start()
+        elif operation=='browser-finish' and request.method=='POST' and account_id is None and set(data)=={'token'}:
+            result=await INSTAGRAM_BROWSER.finish(data['token'])
+        elif operation=='browser-cancel' and request.method=='POST' and account_id is None and set(data)=={'token'}:
+            result=await INSTAGRAM_BROWSER.cancel(data['token'])
         elif account_id is None:
             return respond({'error':'Not found'},404)
         elif operation=='check' and request.method=='POST':
@@ -317,7 +321,14 @@ async def instagram_request(request):
         # Never log or return upstream exceptions or request bodies for account endpoints.
         return respond({'error':'Local Instagram operation failed','code':'internal_error'},500)
 
-app=Starlette(routes=[Route('/',home),Route('/instagram',instagram_page),Route('/api/instagram/{operation}',instagram_request,methods=['GET','POST']),Route('/api/instagram/{account_id}/{operation}',instagram_request,methods=['GET','POST']),Route('/api/status',status),Route('/api/proxies',proxy_status),Route('/api/proxies/refresh',proxy_refresh,methods=['POST']),Route('/api/proxies/next',proxy_next,methods=['POST']),Route('/api/history',history),Route('/api/jobs/{jid}',get_job),Route('/api/upload',upload,methods=['POST']),Route('/api/jobs',start,methods=['POST']),Route('/api/files/{jid}/{name:path}',download)])
+@asynccontextmanager
+async def lifespan(app):
+    try:
+        yield
+    finally:
+        await INSTAGRAM_BROWSER.close()
+
+app=Starlette(lifespan=lifespan,routes=[Route('/',home),Route('/instagram',instagram_page),Route('/api/instagram/{operation}',instagram_request,methods=['GET','POST']),Route('/api/instagram/{account_id}/{operation}',instagram_request,methods=['GET','POST']),Route('/api/status',status),Route('/api/proxies',proxy_status),Route('/api/proxies/refresh',proxy_refresh,methods=['POST']),Route('/api/proxies/next',proxy_next,methods=['POST']),Route('/api/history',history),Route('/api/jobs/{jid}',get_job),Route('/api/upload',upload,methods=['POST']),Route('/api/jobs',start,methods=['POST']),Route('/api/files/{jid}/{name:path}',download)])
 
 async def local_only(request,call_next):
     if request.headers.get('host','') not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}'):

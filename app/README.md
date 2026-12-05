@@ -263,12 +263,21 @@ Install the account provider into the existing virtual environment:
 
     cd /mnt/oscartv-bitmagnet-disk/instagram-mcp
     .venv/bin/python -m pip install -e './app[instagram]'
+    .venv/bin/python -m playwright install chromium
     bash webui/start.sh
 
 Open http://127.0.0.1:8767/instagram or use the Instagram Accounts link in the analyzer.
-Connect with your Instagram username and password (and verification code when required).
+Choose Connect in browser. A separate, visible Chromium window with a temporary
+browser profile opens the official Instagram login page through the currently selected SOCKS5.
+Sign in there yourself, including any 2FA and security checks, then click Finish connection
+in Socialyzer. Only cookies for the Instagram origin in that isolated window are imported
+and verified by Instaloader before storage. Socialyzer never receives passwords or OTPs.
+The window closes on successful connection, cancel, expiry (15 minutes) or app shutdown.
+If the proxy changes during login, start a new browser connection. Existing accounts do not
+need to log in again. If Chromium cannot launch, ensure desktop display and required system
+libraries are available (Playwright install-deps chromium).
 Sessions are saved locally as private JSON, under data/instagram_accounts, not in Git.
-Passwords are not persisted. Disconnect removes the local session and catalog, not old reports.
+Disconnect removes the local session and catalog, not old reports.
 Check / refresh profile validates the session and records one profile snapshot per UTC day.
 Security checkpoints must be completed in Instagram; there is no automated bypass.
 
@@ -284,7 +293,7 @@ with the desired options. The server validates the reference against the account
 retrieves the video using that account, and passes it with metadata to the shared analysis engine.
 No whole video is downloaded while browsing. Original video retention follows the existing option.
 Images/carousels can be browsed but are not passed to the video analyzer.
-Reports are linked to account and shortcode. All account network operations (login, 2FA, session
+Reports are linked to account and shortcode. All account network operations (interactive browser login, session
 verification, profile/catalog/comments, thumbnails and video downloads) require the same SOCKS5
 endpoint selected by Next Proxy in the analyzer. Select it before connecting an account.
 The selected route is pinned for the duration of each operation; the next operation uses the
