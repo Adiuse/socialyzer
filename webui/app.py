@@ -26,7 +26,7 @@ REPORTS = ROOT / 'reports'
 REPORTS.mkdir(mode=0o700, parents=True, exist_ok=True)
 SETTINGS = replace(load_settings(), meta_access_token=None)
 SETTINGS.ensure_dirs()
-INSTAGRAM = InstagramAccounts(ROOT / 'data' / 'instagram_accounts')
+INSTAGRAM = InstagramAccounts(ROOT / 'data' / 'instagram_accounts', proxy_data_dir=SETTINGS.data_dir)
 UI = Path(__file__).resolve().parent
 LOG = logging.getLogger('reel_ui')
 LOCK = threading.RLock()

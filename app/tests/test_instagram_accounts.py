@@ -6,6 +6,21 @@ import pytest
 from reel_mcp.instagram_accounts import InstagramAccounts, metrics, cdn_url
 from reel_mcp.errors import ReelError
 from reel_mcp.config import Settings
+from reel_mcp import proxy_pool
+from reel_mcp.instagram_transport import current_proxy_url
+
+    
+@pytest.fixture(autouse=True)
+def selected_account_proxy(monkeypatch):
+    selection = {"value": "8.8.8.8:1080", "reads": []}
+    def selected(data_dir):
+        selection["reads"].append(data_dir)
+        return selection["value"]
+    def forbidden(*args, **kwargs):
+        pytest.fail("Account operations must never select or rotate a proxy automatically")
+    monkeypatch.setattr(proxy_pool, "selected_proxy", selected)
+    monkeypatch.setattr(proxy_pool, "select_next", forbidden)
+    return selection
 
 
 class TwoFactorAuthRequiredException(Exception):
@@ -239,7 +254,7 @@ def test_expired_session_is_not_used_for_another_fetch(tmp_path, provider, monke
     assert a.check("42")["status"] == "connected"
 
 
-def test_webui_account_to_report_pipeline(tmp_path, provider, monkeypatch, clips):
+def test_webui_account_to_report_pipeline(tmp_path, provider, monkeypatch, clips, selected_account_proxy):
     """Exercise HTTP routes, real video analysis and report linkage without live credentials."""
     import importlib.util
     import shutil
@@ -269,6 +284,7 @@ def test_webui_account_to_report_pipeline(tmp_path, provider, monkeypatch, clips
                                json={"username": "owner", "password": "correct"})
         assert response.status_code == 200, response.text
         assert response.json()["id"] == "42"
+        assert selected_account_proxy["reads"][-1] == webui.SETTINGS.data_dir
         assert "secret-cookie" not in response.text
         response = client.post("/api/instagram/42/catalog?collection=saved", headers=headers,
                                json={"refresh": True})
@@ -331,3 +347,114 @@ def test_instaloader_api_contract():
     assert hasattr(instaloader.NodeIterator, "freeze")
     assert hasattr(instaloader.NodeIterator, "thaw")
     assert "fatal_status_codes" in inspect.signature(instaloader.Instaloader).parameters
+
+
+def test_all_account_operations_use_current_selection(tmp_path, provider, monkeypatch, selected_account_proxy):
+    from reel_mcp import instagram_accounts
+    from PIL import Image
+    from io import BytesIO
+    observed = []
+    def track(cls, name):
+        original = getattr(cls, name)
+        def wrapper(*args, **kwargs):
+            observed.append((name, current_proxy_url()))
+            return original(*args, **kwargs)
+        monkeypatch.setattr(cls, name, wrapper)
+    for method in ("login", "two_factor_login", "test_login", "load_session"):
+        track(Loader, method)
+    for method in ("get_posts", "get_reels", "get_saved_posts"):
+        track(Profile, method)
+    def from_username(context, username):
+        observed.append(("profile", current_proxy_url()))
+        return Profile()
+    monkeypatch.setattr(Profile, "from_username", staticmethod(from_username))
+    def post_from_code(ctx, code):
+        observed.append(("post", current_proxy_url()))
+        post = item(code, owner=99)
+        def comments():
+            observed.append(("comments", current_proxy_url()))
+            return iter([])
+        post.get_comments = comments
+        return post
+    monkeypatch.setattr(provider.Post, "from_shortcode", post_from_code)
+    def download(url, out, cap):
+        observed.append(("cdn", current_proxy_url()))
+        if url.endswith(".jpg"):
+            picture = BytesIO()
+            Image.new("RGB", (20, 20)).save(picture, format="JPEG")
+            out.write(picture.getvalue())
+        else:
+            out.write(b"video")
+    monkeypatch.setattr(instagram_accounts, "download_cdn", download)
+    service = InstagramAccounts(tmp_path / "accounts", provider, proxy_data_dir=tmp_path / "shared")
+    pending = service.connect("owner", "2fa")
+    assert observed == [("login", "socks5h://8.8.8.8:1080")]
+    service.verify_two_factor(pending["token"], "123456")
+    assert all(route == "socks5h://8.8.8.8:1080" for _, route in observed)
+    assert ("two_factor_login", "socks5h://8.8.8.8:1080") in observed
+    # Change the persisted selection (as Next Proxy would). No login again.
+    observed.clear()
+    selected_account_proxy["value"] = "1.1.1.1:1081"
+    service.check("42")
+    for collection in ("posts", "reels", "saved"):
+        service.fetch_page("42", collection, True)
+    service.comments("42", "saved", "saved1", True)
+    service.thumbnail("42")
+    service.thumbnail("42", "saved", "saved1")
+    service.fetch_video("42", "saved", "saved1", tmp_path / "out.mp4", Settings())
+    assert all(route == "socks5h://1.1.1.1:1081" for _, route in observed)
+    assert {name for name, _ in observed} >= {"test_login", "profile", "get_posts", "get_reels",
+                                            "get_saved_posts", "post", "comments", "cdn"}
+    assert sum(name == "cdn" for name, _ in observed) == 3
+    assert "login" not in {name for name, _ in observed}
+    restored = InstagramAccounts(tmp_path / "accounts", provider, proxy_data_dir=tmp_path / "shared")
+    restored.check("42")
+    assert ("load_session", "socks5h://1.1.1.1:1081") in observed
+    assert all(path == tmp_path / "shared" for path in selected_account_proxy["reads"])
+
+
+def test_missing_proxy_blocks_account_network_but_preserves_local_data(tmp_path, provider, monkeypatch, selected_account_proxy):
+    service = InstagramAccounts(tmp_path, provider)
+    pending = service.connect("owner", "2fa")
+    selected_account_proxy["value"] = None
+    with pytest.raises(ReelError) as err:
+        service.verify_two_factor(pending["token"], "123456")
+    assert err.value.code == "proxy_required"
+    selected_account_proxy["value"] = "8.8.8.8:1080"
+    assert service.verify_two_factor(pending["token"], "123456")["id"] == "42"
+    service.fetch_page("42", "saved", True)
+    selected_account_proxy["value"] = None
+    monkeypatch.setattr(Loader, "login", lambda *args: pytest.fail("Direct login attempted"))
+    assert service.accounts()[0]["id"] == "42"
+    assert service.catalog("42", "saved")["loaded"] == 2
+    assert service.overview("42")["profile"]["id"] == "42"
+    for operation in (lambda: service.connect("owner", "correct"),
+                      lambda: service.check("42"),
+                      lambda: service.fetch_page("42", "saved", True),
+                      lambda: service.comments("42", "saved", "saved1"),
+                      lambda: service.thumbnail("42"),
+                      lambda: service.validate_video("42", "saved", "saved1"),
+                      lambda: service.fetch_video("42", "saved", "saved1", tmp_path / "out.mp4", Settings())):
+        with pytest.raises(ReelError) as err:
+            operation()
+        assert err.value.code == "proxy_required"
+    assert service.accounts()[0]["status"] == "connected"
+    assert not (tmp_path / "out.mp4").exists()
+
+
+def test_selection_change_mid_operation_does_not_change_bound_route(tmp_path, provider, monkeypatch, selected_account_proxy):
+    from reel_mcp import instagram_accounts
+    service = InstagramAccounts(tmp_path, provider)
+    service.connect("owner", "correct")
+    service.fetch_page("42", "saved", True)
+    def post_from_code(ctx, code):
+        assert current_proxy_url() == "socks5h://8.8.8.8:1080"
+        selected_account_proxy["value"] = "1.1.1.1:1081"
+        return item(code, owner=99)
+    monkeypatch.setattr(provider.Post, "from_shortcode", post_from_code)
+    def download(url, out, cap):
+        assert current_proxy_url() == "socks5h://8.8.8.8:1080"
+        out.write(b"video")
+    monkeypatch.setattr(instagram_accounts, "download_cdn", download)
+    service.fetch_video("42", "saved", "saved1", tmp_path / "out.mp4", Settings())
+    assert selected_account_proxy["value"] == "1.1.1.1:1081"

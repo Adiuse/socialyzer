@@ -1,4 +1,4 @@
-"""Local, user-authorized Instagram accounts. Never use the public SOCKS5 pool."""
+"""Local, user-authorized Instagram accounts using the selected SOCKS5 proxy."""
 from __future__ import annotations
 
 import io
@@ -14,8 +14,9 @@ from pathlib import Path
 from threading import RLock
 from urllib.parse import urlsplit
 
-import httpx
 from .errors import ReelError
+from .instagram_transport import (InstagramCDNSession, install_instaloader_transport,
+                                  require_selected_proxy, selected_proxy_route)
 from .providers.base import ReelMedia
 
 USER = re.compile(r"[A-Za-z0-9._]{1,30}")
@@ -67,8 +68,8 @@ def cdn_url(url):
 
 def download_cdn(url, output, max_bytes):
     """Fetch only server-provided Instagram CDN URLs, without account cookies or redirects."""
-    with httpx.Client(timeout=40, follow_redirects=False, trust_env=False) as client:
-        with client.stream("GET", cdn_url(url)) as response:
+    with InstagramCDNSession() as client:
+        with client.get(cdn_url(url), stream=True, timeout=40, allow_redirects=False) as response:
             if response.status_code == 429:
                 raise ReelError("rate_limited", "Instagram limited requests; wait before retrying.")
             if response.status_code != 200:
@@ -77,7 +78,7 @@ def download_cdn(url, output, max_bytes):
             if declared and declared.isdecimal() and int(declared) > max_bytes:
                 raise ReelError("too_large", "Media exceeds the configured size limit.")
             size = 0
-            for chunk in response.iter_bytes():
+            for chunk in response.iter_content(chunk_size=64 * 1024):
                 size += len(chunk)
                 if size > max_bytes:
                     raise ReelError("too_large", "Media exceeds the configured size limit.")
@@ -164,8 +165,9 @@ def metrics(items, followers):
 
 
 class InstagramAccounts:
-    def __init__(self, directory, provider=None):
+    def __init__(self, directory, provider=None, *, proxy_data_dir=None):
         self.root = Path(directory)
+        self.proxy_data_dir = Path(proxy_data_dir) if proxy_data_dir is not None else self.root.parent
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.root.chmod(0o700)
         self.provider = provider
@@ -184,8 +186,10 @@ class InstagramAccounts:
         return self.provider
 
     def _new_loader(self):
-        return self._provider().Instaloader(quiet=True, max_connection_attempts=1,
-                                           request_timeout=30, fatal_status_codes=[401, 403, 429])
+        provider = self._provider()
+        install_instaloader_transport(provider)
+        return provider.Instaloader(quiet=True, max_connection_attempts=1,
+                                   request_timeout=30, fatal_status_codes=[401, 403, 429])
 
     def _cooldown(self):
         try:
@@ -197,6 +201,10 @@ class InstagramAccounts:
 
     def _pause(self):
         private_json(self.root / "cooldown.json", {"until": time.time() + RATE_LIMIT_PAUSE_S})
+
+    def _network_route(self):
+        self._cooldown()
+        return selected_proxy_route(self.proxy_data_dir)
 
     def _call(self, func):
         """Never expose third-party exception text (which may contain secrets)."""
@@ -329,7 +337,7 @@ class InstagramAccounts:
             raise ReelError("invalid_username", "Enter a valid Instagram username.")
         if not isinstance(password, str) or not 1 <= len(password) <= 1024:
             raise ReelError("invalid_password", "Enter your Instagram password.")
-        with self.lock:
+        with self.lock, self._network_route():
             self._prune_pending()
             self._cooldown()
             if len(self.pending) >= 5:
@@ -350,7 +358,7 @@ class InstagramAccounts:
     def verify_two_factor(self, token, code):
         if not isinstance(token, str) or not isinstance(code, str) or not re.fullmatch(r"[0-9]{6,8}", code):
             raise ReelError("invalid_code", "Enter the verification code from Instagram.")
-        with self.lock:
+        with self.lock, self._network_route():
             self._prune_pending()
             if token not in self.pending:
                 raise ReelError("verification_expired", "Verification expired. Start connecting again.")
@@ -379,7 +387,7 @@ class InstagramAccounts:
                     if p.is_dir() and ACCOUNT.fullmatch(p.name) and (p / "account.json").is_file()]
 
     def check(self, account_id):
-        with self.lock:
+        with self.lock, self._network_route():
             state = self._read(account_id)
             loader = self._loader(state, checking=True)
             try:
@@ -387,7 +395,7 @@ class InstagramAccounts:
                 if profile["id"] != account_id:
                     raise ReelError("session_unverified", "Session identity does not match the connected account.")
             except ReelError as exc:
-                if exc.code not in ("rate_limited", "instagram_unavailable"):
+                if exc.code not in ("rate_limited", "instagram_unavailable", "proxy_required", "proxy_connection_failed"):
                     state["status"] = "unverified"
                     state["checked_at"] = utc_now()
                     self._write(state)
@@ -449,63 +457,67 @@ class InstagramAccounts:
             old = self._catalog(state, collection)
             if not refresh and old["complete"]:
                 return self.catalog(account_id, collection)
-            self._cooldown()
-            loader = self._loader(state)
-            items = {} if refresh else {item["shortcode"]: item for item in old["items"]}
-            if refresh:
-                self.iterators.pop(key, None)
-            def fetch():
-                if key not in self.iterators:
-                    if not refresh and old.get("fetched_at") and not self._cursor_valid(old):
-                        raise ReelError("refresh_required", "This scan cannot be resumed. Refresh to start a new scan.")
-                    profile = self._provider().Profile.from_username(loader.context, state["profile"]["username"])
-                    if str(profile.userid) != account_id:
-                        raise ReelError("session_unverified", "Account identity does not match.")
-                    method = {"posts": "get_posts", "reels": "get_reels", "saved": "get_saved_posts"}[collection]
-                    iterator = iter(getattr(profile, method)())
-                    if not refresh and old.get("cursor"):
-                        try:
-                            iterator.thaw(self._provider().FrozenNodeIterator(**old["cursor"]))
-                        except (AttributeError, TypeError, ValueError):
-                            raise ReelError("refresh_required", "This scan cannot be resumed. Refresh to start a new scan.") from None
-                        except self._provider().exceptions.InvalidArgumentException:
-                            raise ReelError("refresh_required", "This scan cannot be resumed. Refresh to start a new scan.") from None
-                    self.iterators[key] = iterator
-                iterator = self.iterators[key]
-                complete = False
-                for _ in range(PAGE_SIZE):
+            with self._network_route():
+                return self._fetch_page(state, collection, refresh, old, key)
+
+    def _fetch_page(self, state, collection, refresh, old, key):
+        account_id = state["profile"]["id"]
+        loader = self._loader(state)
+        items = {} if refresh else {item["shortcode"]: item for item in old["items"]}
+        if refresh:
+            self.iterators.pop(key, None)
+        def fetch():
+            if key not in self.iterators:
+                if not refresh and old.get("fetched_at") and not self._cursor_valid(old):
+                    raise ReelError("refresh_required", "This scan cannot be resumed. Refresh to start a new scan.")
+                profile = self._provider().Profile.from_username(loader.context, state["profile"]["username"])
+                if str(profile.userid) != account_id:
+                    raise ReelError("session_unverified", "Account identity does not match.")
+                method = {"posts": "get_posts", "reels": "get_reels", "saved": "get_saved_posts"}[collection]
+                iterator = iter(getattr(profile, method)())
+                if not refresh and old.get("cursor"):
                     try:
-                        post = next(iterator)
-                    except StopIteration:
-                        complete = True
-                        break
-                    item = post_data(post, collection)
-                    if collection != "saved" and item["owner_id"] != account_id:
-                        continue
-                    if CODE.fullmatch(item["shortcode"]):
-                        items[item["shortcode"]] = item
-                cursor = None
-                if complete:
-                    self.iterators.pop(key, None)
-                elif callable(getattr(iterator, "freeze", None)):
-                    # NodeIterator supports this; other iterator implementations may not.
-                    # If serialization is unavailable, the in-memory iterator still works.
-                    try:
-                        candidate = iterator.freeze()._asdict()
-                        json.dumps(candidate, allow_nan=False)
-                        cursor = candidate
+                        iterator.thaw(self._provider().FrozenNodeIterator(**old["cursor"]))
                     except (AttributeError, TypeError, ValueError):
-                        cursor = None
-                state["catalogs"][collection] = {"items": list(items.values()), "complete": complete,
-                                                 "fetched_at": utc_now(), "cursor": cursor}
-                state["session"] = loader.save_session()
-                self._write(state)
-            try:
-                self._account_call(state, fetch)
-            except Exception:
+                        raise ReelError("refresh_required", "This scan cannot be resumed. Refresh to start a new scan.") from None
+                    except self._provider().exceptions.InvalidArgumentException:
+                        raise ReelError("refresh_required", "This scan cannot be resumed. Refresh to start a new scan.") from None
+                self.iterators[key] = iterator
+            iterator = self.iterators[key]
+            complete = False
+            for _ in range(PAGE_SIZE):
+                try:
+                    post = next(iterator)
+                except StopIteration:
+                    complete = True
+                    break
+                item = post_data(post, collection)
+                if collection != "saved" and item["owner_id"] != account_id:
+                    continue
+                if CODE.fullmatch(item["shortcode"]):
+                    items[item["shortcode"]] = item
+            cursor = None
+            if complete:
                 self.iterators.pop(key, None)
-                raise
-            return self.catalog(account_id, collection)
+            elif callable(getattr(iterator, "freeze", None)):
+                # NodeIterator supports this; other iterator implementations may not.
+                # If serialization is unavailable, the in-memory iterator still works.
+                try:
+                    candidate = iterator.freeze()._asdict()
+                    json.dumps(candidate, allow_nan=False)
+                    cursor = candidate
+                except (AttributeError, TypeError, ValueError):
+                    cursor = None
+            state["catalogs"][collection] = {"items": list(items.values()), "complete": complete,
+                                             "fetched_at": utc_now(), "cursor": cursor}
+            state["session"] = loader.save_session()
+            self._write(state)
+        try:
+            self._account_call(state, fetch)
+        except Exception:
+            self.iterators.pop(key, None)
+            raise
+        return self.catalog(account_id, collection)
 
     def _item(self, state, collection, shortcode):
         if not isinstance(shortcode, str) or not CODE.fullmatch(shortcode):
@@ -524,6 +536,7 @@ class InstagramAccounts:
             if not item["is_video"]:
                 raise ReelError("not_video", "Only standalone videos can use the current video analyzer.")
             self._cooldown()
+            require_selected_proxy(self.proxy_data_dir)
             return public_fields(item)
 
     def _post(self, state, item):
@@ -534,7 +547,7 @@ class InstagramAccounts:
         return post
 
     def comments(self, account_id, collection, shortcode, refresh=False):
-        with self.lock:
+        with self.lock, self._network_route():
             state = self._read(account_id)
             item = self._item(state, collection, shortcode)
             key = (account_id, "comments", shortcode)
@@ -577,11 +590,12 @@ class InstagramAccounts:
             if state["status"] != "connected":
                 raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
             try:
-                self._call(lambda: download_cdn(item.get("_thumbnail"), raw, 6 * 1024 * 1024))
+                with self._network_route():
+                    self._call(lambda: download_cdn(item.get("_thumbnail"), raw, 6 * 1024 * 1024))
             except ReelError as exc:
                 # A signed CDN URL can expire. Do not retry denied/rate-limited requests;
                 # use the existing thumbnail until a user refreshes the catalog.
-                if cache.is_file() and exc.code in ("media_unavailable", "rate_limited", "instagram_unavailable"):
+                if cache.is_file() and exc.code in ("media_unavailable", "rate_limited", "instagram_unavailable", "proxy_required", "proxy_connection_failed"):
                     return cache.read_bytes()
                 raise
             raw.seek(0)
@@ -605,7 +619,7 @@ class InstagramAccounts:
             return data
 
     def fetch_video(self, account_id, collection, shortcode, destination, settings):
-        with self.lock:
+        with self.lock, self._network_route():
             state = self._read(account_id)
             item = self._item(state, collection, shortcode)
             if not item["is_video"]:

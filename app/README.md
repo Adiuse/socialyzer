@@ -284,7 +284,18 @@ with the desired options. The server validates the reference against the account
 retrieves the video using that account, and passes it with metadata to the shared analysis engine.
 No whole video is downloaded while browsing. Original video retention follows the existing option.
 Images/carousels can be browsed but are not passed to the video analyzer.
-Reports are linked to account and shortcode. Account sessions never use the application's public SOCKS5 pool. Use a trusted network; Instaloader may honor proxy settings configured in the operating environment.
+Reports are linked to account and shortcode. All account network operations (login, 2FA, session
+verification, profile/catalog/comments, thumbnails and video downloads) require the same SOCKS5
+endpoint selected by Next Proxy in the analyzer. Select it before connecting an account.
+The selected route is pinned for the duration of each operation; the next operation uses the
+current selection, including with an already connected account. If no proxy is selected or the
+selected connection fails, the operation fails without direct access or automatic rotation.
+Stored catalogs, reports and cached thumbnails remain available locally. SOCKS5h resolves
+hostnames through the proxy. HTTPS certificate verification stays enabled, and environment
+proxy settings do not override the chosen endpoint. Public proxies remain untrusted: they see
+connection destinations and can disrupt traffic. Use a trusted network/proxy where possible.
+Instaloader is pinned to 4.16.1 because the integration adapts its module-local session factory;
+verify that contract before upgrading.
 This feature uses a third-party Instagram client; live endpoint compatibility, including saved
 content and Reels, must be checked with a real account. A recognized rate limit pauses subsequent Instagram account network requests across all accounts for 15 minutes (including after restart); no automatic retries or access bypass.
 
