@@ -237,3 +237,97 @@ def test_expired_session_is_not_used_for_another_fetch(tmp_path, provider, monke
     assert a.accounts()[0]["status"] == "unverified"
     assert not (tmp_path / "out.mp4").exists()
     assert a.check("42")["status"] == "connected"
+
+
+def test_webui_account_to_report_pipeline(tmp_path, provider, monkeypatch, clips):
+    """Exercise HTTP routes, real video analysis and report linkage without live credentials."""
+    import importlib.util
+    import shutil
+    import time
+    from pathlib import Path
+    from starlette.testclient import TestClient
+    from reel_mcp import instagram_accounts
+
+    monkeypatch.setenv("MCP_ROOT", str(tmp_path))
+    monkeypatch.setenv("REEL_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("REEL_MAX_DURATION_S", "300")
+    monkeypatch.setenv("REEL_MAX_VIDEO_MB", "150")
+    path = Path(__file__).resolve().parents[2] / "webui" / "app.py"
+    spec = importlib.util.spec_from_file_location("socialyzer_webui_test", path)
+    webui = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(webui)
+    webui.INSTAGRAM.provider = provider
+    base = "http://127.0.0.1:8767"
+    headers = {"Origin": base, "X-Reel-UI": "1"}
+    client = TestClient(webui.app, base_url=base)
+    try:
+        # Same-origin protection also covers new GET endpoints.
+        assert client.get("/instagram").status_code == 200
+        assert client.get("/api/instagram/accounts", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+        assert client.post("/api/instagram/connect", json={"username": "owner", "password": "correct"}).status_code == 403
+        response = client.post("/api/instagram/connect", headers=headers,
+                               json={"username": "owner", "password": "correct"})
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == "42"
+        assert "secret-cookie" not in response.text
+        response = client.post("/api/instagram/42/catalog?collection=saved", headers=headers,
+                               json={"refresh": True})
+        assert response.status_code == 200, response.text
+        items = client.get("/api/instagram/42/catalog?collection=saved").json()["items"]
+        assert len(items) == 2 and items[0]["report_id"] is None
+        def copy_video(url, out, cap):
+            with clips["cuts"].open("rb") as source:
+                shutil.copyfileobj(source, out)
+        monkeypatch.setattr(instagram_accounts, "download_cdn", copy_video)
+        ref = {"account_id": "42", "collection": "saved", "shortcode": "saved1"}
+        # Mixing source types must fail before any job is started.
+        bad = client.post("/api/jobs", headers=headers,
+                          json={"instagram": ref, "url": "https://www.instagram.com/reel/saved1/"})
+        assert bad.status_code == 400
+        bad = client.post("/api/jobs", headers=headers,
+                          json={"instagram": {**ref, "shortcode": "image1"}})
+        assert bad.status_code == 400
+        result = client.post("/api/jobs", headers=headers,
+                             json={"instagram": ref, "max_frames": 4,
+                                   "frame_width": 256, "transcribe": False,
+                                   "include_frames": True, "keep_video": False})
+        assert result.status_code == 202, result.text
+        jid = result.json()["id"]
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            job = client.get("/api/jobs/" + jid).json()
+            if job["status"] != "running":
+                break
+            time.sleep(.1)
+        assert job["status"] == "done", job
+        assert job["instagram"] == ref
+        assert not (tmp_path / "reports" / jid / ".source.mp4").exists()
+        report = client.get("/api/files/" + jid + "/report.json").json()
+        assert report["source"] == "instagram_account"
+        assert report["metadata"]["shortcode"] == "saved1"
+        assert report["metadata"]["account_id"] == "42"
+        assert "secret-cookie" not in json.dumps(report)
+        assert client.get("/api/files/" + jid + "/analysis.zip").status_code == 200
+        saved = client.get("/api/instagram/42/catalog?collection=saved").json()["items"]
+        assert next(x for x in saved if x["shortcode"] == "saved1")["report_id"] == jid
+        assert client.post("/api/instagram/42/disconnect", headers=headers, json={}).status_code == 200
+        assert client.get("/api/instagram/accounts").json() == []
+        assert client.get("/api/jobs/" + jid).status_code == 200
+    finally:
+        webui.EXEC.shutdown(wait=True)
+        client.close()
+
+
+def test_instaloader_api_contract():
+    """Check the installed library's public API rather than just the fake provider."""
+    import inspect
+    instaloader = pytest.importorskip("instaloader")
+    for method in ("login", "two_factor_login", "test_login", "save_session", "load_session"):
+        assert callable(getattr(instaloader.Instaloader, method))
+    for method in ("get_posts", "get_reels", "get_saved_posts"):
+        assert callable(getattr(instaloader.Profile, method))
+    for field in ("video_view_count", "video_play_count", "video_url", "video_duration"):
+        assert hasattr(instaloader.Post, field)
+    assert hasattr(instaloader.NodeIterator, "freeze")
+    assert hasattr(instaloader.NodeIterator, "thaw")
+    assert "fatal_status_codes" in inspect.signature(instaloader.Instaloader).parameters

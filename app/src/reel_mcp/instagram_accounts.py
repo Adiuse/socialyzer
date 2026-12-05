@@ -210,20 +210,24 @@ class InstagramAccounts:
         except Exception as exc:
             name = type(exc).__name__
             raw = str(exc).lower()
-            if name == "TooManyRequestsException" or "429" in raw or "too many requests" in raw or "rate limit" in raw:
+            def status(code):
+                return bool(re.search(r'\b(?:http(?: error)?|status(?: code)?|responded with|response(?: status)?)[\s:="\\]+'
+                                      + str(code) + r'\b|\b' + str(code)
+                                      + r'\s+(?:client error|too many requests|unauthorized|forbidden)\b', raw))
+            if name == "TooManyRequestsException" or status(429) or "too many requests" in raw or "rate limit" in raw:
                 self._pause()
                 code, msg = "rate_limited", "Instagram limited requests; wait before retrying."
             elif "challenge" in raw or "checkpoint" in raw or "feedback_required" in raw:
                 code, msg = "challenge_required", "Complete Instagram's security check in its own app, then reconnect."
             elif name == "BadCredentialsException":
                 code, msg = "bad_credentials", "Incorrect credentials or verification code."
-            elif name == "LoginRequiredException" or "logged out" in raw or "login_required" in raw or "redirected to login page" in raw or "401" in raw:
+            elif name == "LoginRequiredException" or "logged out" in raw or "login_required" in raw or "redirected to login page" in raw or status(401):
                 code, msg = "session_unverified", "Instagram session expired. Check or reconnect the authorized account."
             elif name in ("LoginException", "PrivateProfileNotFollowedException"):
                 code, msg = "access_denied", "Instagram denied access. Check or reconnect the authorized account."
             elif name in ("QueryReturnedNotFoundException", "ProfileNotExistsException"):
                 code, msg = "not_found", "Instagram content or account is unavailable."
-            elif "403" in raw or "401" in raw or "forbidden" in raw:
+            elif name == "QueryReturnedForbiddenException" or status(403) or "forbidden" in raw:
                 code, msg = "access_denied", "Instagram denied this request."
             else:
                 code, msg = "instagram_unavailable", "Instagram request failed. Check connectivity and try again later."
@@ -287,6 +291,8 @@ class InstagramAccounts:
         if not actual or actual.casefold() != username.casefold():
             raise ReelError("session_unverified", "Instagram session could not be verified. Reconnect if necessary.")
         profile = self._call(lambda: self._provider().Profile.from_username(loader.context, actual))
+        if profile.username.casefold() != actual.casefold():
+            raise ReelError("session_unverified", "Instagram returned a different account identity.")
         return self._call(lambda: profile_data(profile))
 
     def _record_profile(self, state, profile):
@@ -482,7 +488,14 @@ class InstagramAccounts:
                 if complete:
                     self.iterators.pop(key, None)
                 elif callable(getattr(iterator, "freeze", None)):
-                    cursor = iterator.freeze()._asdict()
+                    # NodeIterator supports this; other iterator implementations may not.
+                    # If serialization is unavailable, the in-memory iterator still works.
+                    try:
+                        candidate = iterator.freeze()._asdict()
+                        json.dumps(candidate, allow_nan=False)
+                        cursor = candidate
+                    except (AttributeError, TypeError, ValueError):
+                        cursor = None
                 state["catalogs"][collection] = {"items": list(items.values()), "complete": complete,
                                                  "fetched_at": utc_now(), "cursor": cursor}
                 state["session"] = loader.save_session()
@@ -506,8 +519,11 @@ class InstagramAccounts:
         with self.lock:
             state = self._read(account_id)
             item = self._item(state, collection, shortcode)
+            if state["status"] != "connected":
+                raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
             if not item["is_video"]:
                 raise ReelError("not_video", "Only standalone videos can use the current video analyzer.")
+            self._cooldown()
             return public_fields(item)
 
     def _post(self, state, item):
@@ -522,6 +538,8 @@ class InstagramAccounts:
             state = self._read(account_id)
             item = self._item(state, collection, shortcode)
             key = (account_id, "comments", shortcode)
+            if state["status"] != "connected":
+                raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
             if refresh or key not in self.iterators:
                 post = self._post(state, item)
                 self.iterators[key] = self._account_call(state, lambda: iter(post.get_comments()))
@@ -556,7 +574,16 @@ class InstagramAccounts:
             if cache.is_file() and time.time() - cache.stat().st_mtime < 86400:
                 return cache.read_bytes()
             raw = io.BytesIO()
-            self._call(lambda: download_cdn(item.get("_thumbnail"), raw, 6 * 1024 * 1024))
+            if state["status"] != "connected":
+                raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
+            try:
+                self._call(lambda: download_cdn(item.get("_thumbnail"), raw, 6 * 1024 * 1024))
+            except ReelError as exc:
+                # A signed CDN URL can expire. Do not retry denied/rate-limited requests;
+                # use the existing thumbnail until a user refreshes the catalog.
+                if cache.is_file() and exc.code in ("media_unavailable", "rate_limited", "instagram_unavailable"):
+                    return cache.read_bytes()
+                raise
             raw.seek(0)
             try:
                 with Image.open(raw) as image:
