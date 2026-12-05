@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import secrets
 import shutil
 import tempfile
 import time
@@ -19,7 +18,6 @@ from .instagram_transport import (InstagramCDNSession, install_instaloader_trans
                                   require_selected_proxy, selected_proxy_route)
 from .providers.base import ReelMedia
 
-USER = re.compile(r"[A-Za-z0-9._]{1,30}")
 ACCOUNT = re.compile(r"[0-9]{1,24}")
 CODE = re.compile(r"[A-Za-z0-9_-]{5,32}")
 COLLECTIONS = ("posts", "reels", "saved")
@@ -172,7 +170,6 @@ class InstagramAccounts:
         self.root.chmod(0o700)
         self.provider = provider
         self.lock = RLock()
-        self.pending = {}
         self.loaders = {}
         self.iterators = {}
 
@@ -225,8 +222,10 @@ class InstagramAccounts:
             if name == "TooManyRequestsException" or status(429) or "too many requests" in raw or "rate limit" in raw:
                 self._pause()
                 code, msg = "rate_limited", "Instagram limited requests; wait before retrying."
-            elif "challenge" in raw or "checkpoint" in raw or "feedback_required" in raw:
-                code, msg = "challenge_required", "Complete Instagram's security check in its own app, then reconnect."
+            elif "feedback_required" in raw:
+                code, msg = "challenge_required", "Instagram restricted this request. Check the browser or Instagram app before trying again."
+            elif "challenge" in raw or "checkpoint" in raw:
+                code, msg = "challenge_required", "Complete Instagram's security check in the login browser or Instagram app, then reconnect."
             elif name == "BadCredentialsException":
                 code, msg = "bad_credentials", "Incorrect credentials or verification code."
             elif name == "LoginRequiredException" or "logged out" in raw or "login_required" in raw or "redirected to login page" in raw or status(401):
@@ -266,11 +265,6 @@ class InstagramAccounts:
     def _write(self, state):
         private_json(self._path(state["profile"]["id"]), state)
 
-    def _prune_pending(self):
-        for token, entry in list(self.pending.items()):
-            if time.monotonic() >= entry[2]:
-                self.pending.pop(token, None)
-
     def _invalidate(self, account_id):
         self.loaders.pop(account_id, None)
         for key in list(self.iterators):
@@ -287,7 +281,7 @@ class InstagramAccounts:
             self.loaders[account_id] = loader
         return self.loaders[account_id]
 
-    def _verified_profile(self, loader, username):
+    def _verified_profile(self, loader, username=None):
         errors = getattr(loader.context, "error_log", [])
         start = len(errors)
         actual = self._call(loader.test_login)
@@ -296,7 +290,7 @@ class InstagramAccounts:
             def failed_check():
                 raise RuntimeError(" ".join(str(error) for error in errors[start:]))
             self._call(failed_check)
-        if not actual or actual.casefold() != username.casefold():
+        if not actual or (username is not None and actual.casefold() != username.casefold()):
             raise ReelError("session_unverified", "Instagram session could not be verified. Reconnect if necessary.")
         profile = self._call(lambda: self._provider().Profile.from_username(loader.context, actual))
         if profile.username.casefold() != actual.casefold():
@@ -316,8 +310,7 @@ class InstagramAccounts:
         else:
             history.append(sample)
 
-    def _finish_login(self, loader, username):
-        profile = self._verified_profile(loader, username)
+    def _store_profile(self, loader, profile):
         account_id = profile["id"]
         try:
             state = self._read(account_id)
@@ -332,52 +325,34 @@ class InstagramAccounts:
         self.loaders[account_id] = loader
         return self._public_account(state)
 
-    def connect(self, username, password):
-        if not isinstance(username, str) or not USER.fullmatch(username):
-            raise ReelError("invalid_username", "Enter a valid Instagram username.")
-        if not isinstance(password, str) or not 1 <= len(password) <= 1024:
-            raise ReelError("invalid_password", "Enter your Instagram password.")
-        with self.lock, self._network_route():
-            self._prune_pending()
+    def browser_login_route(self):
+        """Read the selected route without changing it or opening a connection."""
+        with self.lock:
             self._cooldown()
-            if len(self.pending) >= 5:
-                raise ReelError("too_many_pending", "Cancel a pending verification or wait for it to expire.")
+            return require_selected_proxy(self.proxy_data_dir)
+
+    def pause_browser_login(self):
+        with self.lock:
+            self._pause()
+
+    def import_browser_session(self, cookies, expected_proxy):
+        """Accept cookies only from the isolated, explicitly authorized login window."""
+        if (not isinstance(cookies, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                for k, v in cookies.items()) or not cookies.get("sessionid")
+                or not cookies.get("csrftoken") or not ACCOUNT.fullmatch(cookies.get("ds_user_id", ""))):
+            raise ReelError("browser_not_logged_in", "Sign in to Instagram in the opened browser, then finish the connection.")
+        with self.lock, self._network_route() as route:
+            if route != expected_proxy:
+                raise ReelError("proxy_changed", "The selected proxy changed. Start a new browser connection.")
             loader = self._new_loader()
-            try:
-                loader.login(username, password)
-            except self._provider().exceptions.TwoFactorAuthRequiredException:
-                token = secrets.token_urlsafe(24)
-                self.pending[token] = (loader, username, time.monotonic() + 300, 0)
-                return {"status": "two_factor_required", "token": token}
-            except Exception as exc:
-                def fail():
-                    raise exc
-                self._call(fail)
-            return self._finish_login(loader, username)
-
-    def verify_two_factor(self, token, code):
-        if not isinstance(token, str) or not isinstance(code, str) or not re.fullmatch(r"[0-9]{6,8}", code):
-            raise ReelError("invalid_code", "Enter the verification code from Instagram.")
-        with self.lock, self._network_route():
-            self._prune_pending()
-            if token not in self.pending:
-                raise ReelError("verification_expired", "Verification expired. Start connecting again.")
-            self._cooldown()
-            loader, username, expiry, attempts = self.pending.pop(token)
-            try:
-                self._call(lambda: loader.two_factor_login(code))
-            except ReelError as exc:
-                if exc.code == "bad_credentials" and attempts < 2:
-                    self.pending[token] = (loader, username, expiry, attempts + 1)
-                elif exc.code in ("proxy_connection_failed", "rate_limited", "instagram_unavailable"):
-                    self.pending[token] = (loader, username, expiry, attempts)
-                raise
-            return self._finish_login(loader, username)
-
-    def cancel(self, token):
-        if isinstance(token, str):
-            with self.lock:
-                self.pending.pop(token, None)
+            # This is the same cookie import flow used by Instaloader's browser
+            # import command. No password, OTP or browser profile is read.
+            self._call(lambda: loader.context.update_cookies(cookies))
+            profile = self._verified_profile(loader)
+            if profile["id"] != cookies["ds_user_id"]:
+                raise ReelError("session_unverified", "Instagram returned a different account identity.")
+            loader.context.username = profile["username"]
+            return self._store_profile(loader, profile)
 
     def _public_account(self, state):
         return {**public_fields(state["profile"]), "status": state["status"],
