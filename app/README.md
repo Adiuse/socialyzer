@@ -274,7 +274,7 @@ Security checkpoints must be completed in Instagram; there is no automated bypas
 
 Overview reports statistics for loaded own content only. Posts, Reels and Saved are paginated;
 refresh starts a new scan, load more continues it, and search/sort operates on fetched content.
-An interrupted process requires restarting an incomplete scan. Missing metrics remain unknown.
+An interrupted scan resumes from a saved Instaloader cursor when supported and still valid; otherwise Refresh explicitly starts a new scan without silently discarding the previously fetched catalog. Missing metrics remain unknown.
 Posts and reels can overlap and are reported separately. Private Insights (reach, watch time, etc.)
 are not inferred. Profile growth is recorded from the first connection onward.
 
@@ -284,8 +284,8 @@ with the desired options. The server validates the reference against the account
 retrieves the video using that account, and passes it with metadata to the shared analysis engine.
 No whole video is downloaded while browsing. Original video retention follows the existing option.
 Images/carousels can be browsed but are not passed to the video analyzer.
-Reports are linked to account and shortcode. Account sessions never use the public SOCKS5 pool.
+Reports are linked to account and shortcode. Account sessions never use the application's public SOCKS5 pool. Use a trusted network; Instaloader may honor proxy settings configured in the operating environment.
 This feature uses a third-party Instagram client; live endpoint compatibility, including saved
-content and Reels, must be checked with a real account. Rate limits and access denials are not bypassed.
+content and Reels, must be checked with a real account. A recognized rate limit pauses subsequent Instagram account network requests across all accounts for 15 minutes (including after restart); no automatic retries or access bypass.
 
 Local tests: from app, run python -m pytest tests/test_instagram_accounts.py.

@@ -21,7 +21,7 @@ dependencies = [
 # Local speech-to-text. Without it everything still works, minus the transcript.
 transcribe = ["faster-whisper>=1.1"]
 dev = ["pytest>=8"]
-instagram = ["instaloader>=4.14.3,<5"]
+instagram = ["instaloader>=4.14.3,<5", "Pillow>=10"]
 
 [project.scripts]
 reel-mcp = "reel_mcp.cli:main"

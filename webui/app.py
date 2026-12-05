@@ -133,7 +133,10 @@ def work(job, url, video_file, opts):
         dump(staging/'manifest.json',manifest); staging.rename(folder)
         with LOCK: job.update(manifest); ACTIVE=None
     except Exception as exc:
-        LOG.exception('Analysis failed')
+        if opts.get('instagram'):
+            LOG.warning('Instagram analysis failed: %s', exc.code if isinstance(exc, ReelError) else type(exc).__name__)
+        else:
+            LOG.exception('Analysis failed')
         if isinstance(exc,ReelError): message=f'[{exc.code}] {exc.message}'
         else: message='Local processing failed; inspect terminal logs.'
         shutil.rmtree(staging,ignore_errors=True)
@@ -319,6 +322,8 @@ app=Starlette(routes=[Route('/',home),Route('/instagram',instagram_page),Route('
 async def local_only(request,call_next):
     if request.headers.get('host','') not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}'):
         return PlainTextResponse('Invalid Host',403)
+    if request.url.path.startswith('/api/instagram/') and request.headers.get('sec-fetch-site') in ('cross-site','same-site'):
+        return PlainTextResponse('Invalid origin',403)
     if request.method not in ('GET','HEAD'):
         if request.headers.get('origin') not in (f'http://127.0.0.1:{PORT}',f'http://localhost:{PORT}') or request.headers.get('x-reel-ui')!='1': return PlainTextResponse('Invalid origin',403)
     response=await call_next(request)

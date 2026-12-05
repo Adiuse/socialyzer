@@ -23,6 +23,7 @@ ACCOUNT = re.compile(r"[0-9]{1,24}")
 CODE = re.compile(r"[A-Za-z0-9_-]{5,32}")
 COLLECTIONS = ("posts", "reels", "saved")
 PAGE_SIZE = 12
+RATE_LIMIT_PAUSE_S = 15 * 60
 
 
 def utc_now():
@@ -186,22 +187,39 @@ class InstagramAccounts:
         return self._provider().Instaloader(quiet=True, max_connection_attempts=1,
                                            request_timeout=30, fatal_status_codes=[401, 403, 429])
 
+    def _cooldown(self):
+        try:
+            until = json.loads((self.root / "cooldown.json").read_text())["until"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if until > time.time():
+            raise ReelError("rate_limited", "Instagram requests are paused after a rate limit. Wait before retrying.")
+
+    def _pause(self):
+        private_json(self.root / "cooldown.json", {"until": time.time() + RATE_LIMIT_PAUSE_S})
+
     def _call(self, func):
         """Never expose third-party exception text (which may contain secrets)."""
+        self._cooldown()
         try:
             return func()
-        except ReelError:
+        except ReelError as exc:
+            if exc.code == "rate_limited":
+                self._pause()
             raise
         except Exception as exc:
             name = type(exc).__name__
             raw = str(exc).lower()
-            if "429" in raw or "too many requests" in raw or "rate limit" in raw:
+            if name == "TooManyRequestsException" or "429" in raw or "too many requests" in raw or "rate limit" in raw:
+                self._pause()
                 code, msg = "rate_limited", "Instagram limited requests; wait before retrying."
-            elif "challenge" in raw or "checkpoint" in raw:
+            elif "challenge" in raw or "checkpoint" in raw or "feedback_required" in raw:
                 code, msg = "challenge_required", "Complete Instagram's security check in its own app, then reconnect."
             elif name == "BadCredentialsException":
                 code, msg = "bad_credentials", "Incorrect credentials or verification code."
-            elif name in ("LoginRequiredException", "LoginException", "PrivateProfileNotFollowedException"):
+            elif name == "LoginRequiredException" or "logged out" in raw or "login_required" in raw or "redirected to login page" in raw or "401" in raw:
+                code, msg = "session_unverified", "Instagram session expired. Check or reconnect the authorized account."
+            elif name in ("LoginException", "PrivateProfileNotFollowedException"):
                 code, msg = "access_denied", "Instagram denied access. Check or reconnect the authorized account."
             elif name in ("QueryReturnedNotFoundException", "ProfileNotExistsException"):
                 code, msg = "not_found", "Instagram content or account is unavailable."
@@ -210,6 +228,17 @@ class InstagramAccounts:
             else:
                 code, msg = "instagram_unavailable", "Instagram request failed. Check connectivity and try again later."
             raise ReelError(code, msg) from None
+
+    def _account_call(self, state, func):
+        try:
+            return self._call(func)
+        except ReelError as exc:
+            if exc.code in ("session_unverified", "challenge_required"):
+                state["status"] = "unverified"
+                state["checked_at"] = utc_now()
+                self._write(state)
+                self._invalidate(state["profile"]["id"])
+            raise
 
     def _path(self, account_id):
         if not isinstance(account_id, str) or not ACCOUNT.fullmatch(account_id):
@@ -236,7 +265,9 @@ class InstagramAccounts:
             if key[0] == account_id:
                 self.iterators.pop(key)
 
-    def _loader(self, state):
+    def _loader(self, state, *, checking=False):
+        if not checking and state["status"] != "connected":
+            raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
         account_id = state["profile"]["id"]
         if account_id not in self.loaders:
             loader = self._new_loader()
@@ -245,7 +276,14 @@ class InstagramAccounts:
         return self.loaders[account_id]
 
     def _verified_profile(self, loader, username):
+        errors = getattr(loader.context, "error_log", [])
+        start = len(errors)
         actual = self._call(loader.test_login)
+        # Instaloader.test_login may catch transport/fatal-status exceptions and return None.
+        if not actual and len(errors) > start:
+            def failed_check():
+                raise RuntimeError(" ".join(str(error) for error in errors[start:]))
+            self._call(failed_check)
         if not actual or actual.casefold() != username.casefold():
             raise ReelError("session_unverified", "Instagram session could not be verified. Reconnect if necessary.")
         profile = self._call(lambda: self._provider().Profile.from_username(loader.context, actual))
@@ -287,6 +325,7 @@ class InstagramAccounts:
             raise ReelError("invalid_password", "Enter your Instagram password.")
         with self.lock:
             self._prune_pending()
+            self._cooldown()
             if len(self.pending) >= 5:
                 raise ReelError("too_many_pending", "Cancel a pending verification or wait for it to expire.")
             loader = self._new_loader()
@@ -309,6 +348,7 @@ class InstagramAccounts:
             self._prune_pending()
             if token not in self.pending:
                 raise ReelError("verification_expired", "Verification expired. Start connecting again.")
+            self._cooldown()
             loader, username, expiry, attempts = self.pending.pop(token)
             try:
                 self._call(lambda: loader.two_factor_login(code))
@@ -335,16 +375,17 @@ class InstagramAccounts:
     def check(self, account_id):
         with self.lock:
             state = self._read(account_id)
-            loader = self._loader(state)
+            loader = self._loader(state, checking=True)
             try:
                 profile = self._verified_profile(loader, state["profile"]["username"])
                 if profile["id"] != account_id:
                     raise ReelError("session_unverified", "Session identity does not match the connected account.")
-            except ReelError:
-                state["status"] = "unverified"
-                state["checked_at"] = utc_now()
-                self._write(state)
-                self._invalidate(account_id)
+            except ReelError as exc:
+                if exc.code not in ("rate_limited", "instagram_unavailable"):
+                    state["status"] = "unverified"
+                    state["checked_at"] = utc_now()
+                    self._write(state)
+                    self._invalidate(account_id)
                 raise
             self._record_profile(state, profile)
             state["session"] = self._call(loader.save_session)
@@ -378,13 +419,20 @@ class InstagramAccounts:
         self._collection(collection)
         return state["catalogs"].get(collection, {"items": [], "complete": False})
 
+    def _cursor_valid(self, catalog):
+        cursor = catalog.get("cursor")
+        return isinstance(cursor, dict) and (cursor.get("best_before") is None
+                                             or cursor["best_before"] > time.time())
+
     def catalog(self, account_id, collection):
         with self.lock:
             state = self._read(account_id)
             catalog = self._catalog(state, collection)
             return {"items": [public_fields(item) for item in catalog["items"]],
                     "complete": catalog["complete"], "loaded": len(catalog["items"]),
-                    "can_continue": (account_id, collection) in self.iterators,
+                    "can_continue": (not catalog["complete"] and
+                                     (not catalog.get("fetched_at") or
+                                      (account_id, collection) in self.iterators or self._cursor_valid(catalog))),
                     "fetched_at": catalog.get("fetched_at")}
 
     def fetch_page(self, account_id, collection, refresh=False):
@@ -393,21 +441,31 @@ class InstagramAccounts:
             state = self._read(account_id)
             key = (account_id, collection)
             old = self._catalog(state, collection)
-            loader = self._loader(state)
             if not refresh and old["complete"]:
                 return self.catalog(account_id, collection)
-            restart = refresh or key not in self.iterators
-            try:
-                if restart:
-                    profile = self._call(lambda: self._provider().Profile.from_username(
-                        loader.context, state["profile"]["username"]))
+            self._cooldown()
+            loader = self._loader(state)
+            items = {} if refresh else {item["shortcode"]: item for item in old["items"]}
+            if refresh:
+                self.iterators.pop(key, None)
+            def fetch():
+                if key not in self.iterators:
+                    if not refresh and old.get("fetched_at") and not self._cursor_valid(old):
+                        raise ReelError("refresh_required", "This scan cannot be resumed. Refresh to start a new scan.")
+                    profile = self._provider().Profile.from_username(loader.context, state["profile"]["username"])
                     if str(profile.userid) != account_id:
                         raise ReelError("session_unverified", "Account identity does not match.")
-                    iterator = self._call(lambda: iter(getattr(profile, {"posts": "get_posts", "reels": "get_reels",
-                                                        "saved": "get_saved_posts"}[collection])()))
+                    method = {"posts": "get_posts", "reels": "get_reels", "saved": "get_saved_posts"}[collection]
+                    iterator = iter(getattr(profile, method)())
+                    if not refresh and old.get("cursor"):
+                        try:
+                            iterator.thaw(self._provider().FrozenNodeIterator(**old["cursor"]))
+                        except (AttributeError, TypeError, ValueError):
+                            raise ReelError("refresh_required", "This scan cannot be resumed. Refresh to start a new scan.") from None
+                        except self._provider().exceptions.InvalidArgumentException:
+                            raise ReelError("refresh_required", "This scan cannot be resumed. Refresh to start a new scan.") from None
                     self.iterators[key] = iterator
                 iterator = self.iterators[key]
-                items = {} if restart else {item["shortcode"]: item for item in old["items"]}
                 complete = False
                 for _ in range(PAGE_SIZE):
                     try:
@@ -420,18 +478,20 @@ class InstagramAccounts:
                         continue
                     if CODE.fullmatch(item["shortcode"]):
                         items[item["shortcode"]] = item
+                cursor = None
                 if complete:
                     self.iterators.pop(key, None)
-            except Exception as exc:
+                elif callable(getattr(iterator, "freeze", None)):
+                    cursor = iterator.freeze()._asdict()
+                state["catalogs"][collection] = {"items": list(items.values()), "complete": complete,
+                                                 "fetched_at": utc_now(), "cursor": cursor}
+                state["session"] = loader.save_session()
+                self._write(state)
+            try:
+                self._account_call(state, fetch)
+            except Exception:
                 self.iterators.pop(key, None)
-                def fail():
-                    raise exc
-                self._call(fail)
-            # Do not keep stale entries after a new scan reaches the end.
-            state["catalogs"][collection] = {"items": list(items.values()), "complete": complete,
-                                             "fetched_at": utc_now()}
-            state["session"] = self._call(loader.save_session)
-            self._write(state)
+                raise
             return self.catalog(account_id, collection)
 
     def _item(self, state, collection, shortcode):
@@ -452,7 +512,7 @@ class InstagramAccounts:
 
     def _post(self, state, item):
         loader = self._loader(state)
-        post = self._call(lambda: self._provider().Post.from_shortcode(loader.context, item["shortcode"]))
+        post = self._account_call(state, lambda: self._provider().Post.from_shortcode(loader.context, item["shortcode"]))
         if post.shortcode != item["shortcode"] or str(post.owner_id) != item["owner_id"]:
             raise ReelError("content_mismatch", "Instagram returned different content.")
         return post
@@ -464,7 +524,8 @@ class InstagramAccounts:
             key = (account_id, "comments", shortcode)
             if refresh or key not in self.iterators:
                 post = self._post(state, item)
-                self.iterators[key] = self._call(lambda: iter(post.get_comments()))
+                self.iterators[key] = self._account_call(state, lambda: iter(post.get_comments()))
+            self._cooldown()
             results = []
             complete = False
             try:
@@ -482,7 +543,7 @@ class InstagramAccounts:
                 self.iterators.pop(key, None)
                 def fail():
                     raise exc
-                self._call(fail)
+                self._account_call(state, fail)
             return {"items": results, "complete": complete}
 
     def thumbnail(self, account_id, collection=None, shortcode=None):
@@ -525,17 +586,17 @@ class InstagramAccounts:
             post = self._post(state, item)
             if not post.is_video:
                 raise ReelError("not_video", "Instagram no longer exposes this video.")
-            duration = self._call(lambda: optional(post, "video_duration"))
+            duration = self._account_call(state, lambda: optional(post, "video_duration"))
             if duration is not None and duration > settings.max_duration_s:
                 raise ReelError("too_long", "Video exceeds the configured duration limit.")
-            url = self._call(lambda: post.video_url)
+            url = self._account_call(state, lambda: post.video_url)
+            metadata = public_fields(self._account_call(state, lambda: post_data(post, collection)))
             try:
                 with Path(destination).open("xb") as file:
                     self._call(lambda: download_cdn(url, file, settings.max_video_mb * 1024 * 1024))
             except Exception:
                 Path(destination).unlink(missing_ok=True)
                 raise
-            metadata = public_fields(item)
             metadata.update(platform="Instagram", account_id=account_id, collection=collection)
             return ReelMedia(Path(destination), "instagram_account", metadata,
                              ["Retrieved using the user's connected Instagram account."])

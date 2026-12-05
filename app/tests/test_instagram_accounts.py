@@ -157,3 +157,83 @@ def test_authenticated_handoff_metadata(tmp_path, provider, monkeypatch):
 def test_cdn_rejects_untrusted_urls(url):
     with pytest.raises(ReelError):
         cdn_url(url)
+
+
+def test_rate_limit_blocks_later_requests_and_survives_restart(tmp_path, provider, monkeypatch):
+    a = InstagramAccounts(tmp_path, provider)
+    a.connect("owner", "correct")
+    def limited(self):
+        raise RuntimeError("HTTP 429 Too Many Requests")
+    monkeypatch.setattr(Profile, "get_reels", limited)
+    with pytest.raises(ReelError) as err:
+        a.fetch_page("42", "reels", True)
+    assert err.value.code == "rate_limited"
+    calls = []
+    monkeypatch.setattr(Loader, "login", lambda *args: calls.append(args))
+    b = InstagramAccounts(tmp_path, provider)
+    with pytest.raises(ReelError) as err:
+        b.connect("owner", "correct")
+    assert err.value.code == "rate_limited" and not calls
+    assert b.accounts()[0]["id"] == "42"
+
+
+def test_interrupted_scan_does_not_replace_catalog(tmp_path, provider):
+    a = InstagramAccounts(tmp_path, provider)
+    a.connect("owner", "correct")
+    a.fetch_page("42", "posts", True)
+    b = InstagramAccounts(tmp_path, provider)
+    assert not b.catalog("42", "posts")["can_continue"]
+    with pytest.raises(ReelError) as err:
+        b.fetch_page("42", "posts")
+    assert err.value.code == "refresh_required"
+    assert b.catalog("42", "posts")["loaded"] == 12
+    assert b.fetch_page("42", "posts", True)["loaded"] == 12
+    assert b.fetch_page("42", "posts")["complete"]
+
+
+def test_resume_frozen_catalog(tmp_path, provider, monkeypatch):
+    from collections import namedtuple
+    import time
+    Frozen = namedtuple("Frozen", "offset best_before")
+    class Iterator:
+        def __init__(self):
+            self.offset = 0
+        def __iter__(self):
+            return self
+        def __next__(self):
+            if self.offset >= 15:
+                raise StopIteration
+            result = item("post%02d" % self.offset)
+            self.offset += 1
+            return result
+        def freeze(self):
+            return Frozen(self.offset, time.time() + 3600)
+        def thaw(self, cursor):
+            self.offset = cursor.offset
+    provider.FrozenNodeIterator = Frozen
+    monkeypatch.setattr(Profile, "get_posts", lambda self: Iterator())
+    a = InstagramAccounts(tmp_path, provider)
+    a.connect("owner", "correct")
+    assert a.fetch_page("42", "posts", True)["loaded"] == 12
+    b = InstagramAccounts(tmp_path, provider)
+    assert b.catalog("42", "posts")["can_continue"]
+    result = b.fetch_page("42", "posts")
+    assert result["complete"] and result["loaded"] == 15
+    assert "cursor" not in result
+
+
+def test_expired_session_is_not_used_for_another_fetch(tmp_path, provider, monkeypatch):
+    a = InstagramAccounts(tmp_path, provider)
+    a.connect("owner", "correct")
+    a.fetch_page("42", "saved", True)
+    class LoginRequiredException(Exception):
+        pass
+    def expired(*args):
+        raise LoginRequiredException()
+    monkeypatch.setattr(provider.Post, "from_shortcode", expired)
+    with pytest.raises(ReelError) as err:
+        a.fetch_video("42", "saved", "saved1", tmp_path / "out.mp4", Settings())
+    assert err.value.code == "session_unverified"
+    assert a.accounts()[0]["status"] == "unverified"
+    assert not (tmp_path / "out.mp4").exists()
+    assert a.check("42")["status"] == "connected"
