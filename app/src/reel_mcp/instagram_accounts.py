@@ -369,6 +369,8 @@ class InstagramAccounts:
             except ReelError as exc:
                 if exc.code == "bad_credentials" and attempts < 2:
                     self.pending[token] = (loader, username, expiry, attempts + 1)
+                elif exc.code in ("proxy_connection_failed", "rate_limited", "instagram_unavailable"):
+                    self.pending[token] = (loader, username, expiry, attempts)
                 raise
             return self._finish_login(loader, username)
 
