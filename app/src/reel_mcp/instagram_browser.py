@@ -40,12 +40,13 @@ def session_cookies(entries):
         domain = entry.get("domain", "").lower()
         if domain not in ("instagram.com", ".instagram.com", "www.instagram.com", ".www.instagram.com"):
             continue
-        if entry.get("path") != "/" or entry.get("expires", -1) not in (-1, 0) and entry["expires"] <= time.time():
+        expires = entry.get("expires", -1)
+        if entry.get("path") != "/" or (expires not in (-1, 0) and expires <= time.time()):
             continue
         name, value = entry.get("name"), entry.get("value")
         if not isinstance(name, str) or not isinstance(value, str):
             continue
-        if name in ("sessionid", "csrftoken", "ds_user_id") and not entry.get("secure"):
+        if name == "sessionid" and not entry.get("secure"):
             continue
         # Reject ambiguous identities rather than choose one silently.
         if name in cookies and cookies[name] != value:

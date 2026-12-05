@@ -292,6 +292,10 @@ class InstagramAccounts:
             self._call(failed_check)
         if not actual or (username is not None and actual.casefold() != username.casefold()):
             raise ReelError("session_unverified", "Instagram session could not be verified. Reconnect if necessary.")
+        if username is None:
+            # After verifying the imported cookie identity, construct the
+            # regular authenticated Session (including its CSRF header).
+            self._call(lambda: loader.load_session(actual, loader.save_session()))
         profile = self._call(lambda: self._provider().Profile.from_username(loader.context, actual))
         if profile.username.casefold() != actual.casefold():
             raise ReelError("session_unverified", "Instagram returned a different account identity.")

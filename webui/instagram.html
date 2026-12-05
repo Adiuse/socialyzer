@@ -51,5 +51,5 @@ $('finishLogin').onclick=()=>run(async()=>{try{const r=await request('browser-fi
 $('cancelLogin').onclick=()=>run(async()=>{await request('browser-cancel',{body:{token}});token=null});
 $('check').onclick=()=>run(async()=>{try{await request('check',{account:id,body:{}})}finally{await loadAccounts()}});$('disconnect').onclick=()=>{if(confirm(t('confirm')))run(async()=>{await request('disconnect',{account:id,body:{}});await loadAccounts('')})};
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>run(async()=>{tab=b.dataset.tab;catalog={items:[]};$('cards').replaceChildren();await loadTab(true)}));$('refresh').onclick=()=>run(()=>fetchPage(true));$('more').onclick=()=>run(()=>fetchPage(false));$('search').oninput=renderCards;$('sort').onchange=renderCards;$('filter').onchange=renderCards;$('layout').onclick=()=>{list=!list;renderCards()};
-language(lang);run(async()=>{const s=await request('browser-status');token=s.token||null;await loadAccounts()});
+language(lang);run(async()=>{const s=await request('browser-status');token=s.token||null;await loadAccounts();if(s.code==='rate_limited')throw new Error(lang==='fa'?'اینستاگرام درخواست‌ها را محدود کرده است؛ پیش از تلاش مجدد صبر کنید.':'Instagram limited requests; wait before retrying.')});
 </script></body></html>

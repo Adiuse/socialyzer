@@ -23,12 +23,11 @@ def selected_account_proxy(monkeypatch):
     return selection
 
 
-class TwoFactorAuthRequiredException(Exception):
-    pass
+COOKIE_DATA = {"sessionid": "secret-cookie", "csrftoken": "fake-csrf", "ds_user_id": "42"}
 
 
-class BadCredentialsException(Exception):
-    pass
+def connect(service):
+    return service.import_browser_session(COOKIE_DATA, service.browser_login_route())
 
 
 def item(code, owner=42, video=True):
@@ -67,44 +66,37 @@ class Profile:
 
 
 class Loader:
-    context = object()
-    username = None
-
     def __init__(self, **kwargs):
         assert kwargs["max_connection_attempts"] == 1
+        self.context = self
+        self.username = None
+        self.cookies = {}
 
-    def login(self, username, password):
-        self.username = username
-        if password == "2fa":
-            raise TwoFactorAuthRequiredException()
-        if password != "correct":
-            raise BadCredentialsException("sensitive exception")
-
-    def two_factor_login(self, code):
-        if code != "123456":
-            raise BadCredentialsException()
+    def update_cookies(self, cookies):
+        self.cookies = dict(cookies)
 
     def test_login(self):
-        return self.username
+        return "owner" if self.cookies.get("sessionid") == "secret-cookie" else None
 
     def save_session(self):
-        return {"sessionid": "secret-cookie"}
+        return dict(self.cookies)
 
     def load_session(self, username, session):
         assert session["sessionid"] == "secret-cookie"
+        self.cookies = dict(session)
         self.username = username
 
 
 @pytest.fixture
 def provider():
     return SimpleNamespace(Instaloader=Loader, Profile=Profile,
-                           exceptions=SimpleNamespace(TwoFactorAuthRequiredException=TwoFactorAuthRequiredException),
+                           exceptions=SimpleNamespace(InvalidArgumentException=ValueError),
                            Post=SimpleNamespace(from_shortcode=lambda ctx, code: item(code, owner=99)))
 
 
 def test_connect_persist_restore_disconnect(tmp_path, provider):
     a = InstagramAccounts(tmp_path, provider)
-    result = a.connect("owner", "correct")
+    result = connect(a)
     assert result["id"] == "42" and "session" not in result
     path = tmp_path / "42" / "account.json"
     assert path.stat().st_mode & 0o777 == 0o600
@@ -116,22 +108,25 @@ def test_connect_persist_restore_disconnect(tmp_path, provider):
     assert restored.accounts() == []
 
 
-def test_two_factor_and_bad_credentials(tmp_path, provider):
+def test_browser_session_requires_verified_identity(tmp_path, provider):
     a = InstagramAccounts(tmp_path, provider)
-    with pytest.raises(ReelError, match="Incorrect"):
-        a.connect("owner", "wrong")
-    pending = a.connect("owner", "2fa")
+    route = a.browser_login_route()
+    with pytest.raises(ReelError) as err:
+        a.import_browser_session({}, route)
+    assert err.value.code == "browser_not_logged_in"
+    with pytest.raises(ReelError) as err:
+        a.import_browser_session({**COOKIE_DATA, "sessionid": "invalid"}, route)
+    assert err.value.code == "session_unverified"
+    with pytest.raises(ReelError) as err:
+        a.import_browser_session({**COOKIE_DATA, "ds_user_id": "99"}, route)
+    assert err.value.code == "session_unverified"
     assert a.accounts() == []
-    with pytest.raises(ReelError, match="Incorrect"):
-        a.verify_two_factor(pending["token"], "000000")
-    assert a.verify_two_factor(pending["token"], "123456")["id"] == "42"
-    with pytest.raises(ReelError):
-        a.verify_two_factor(pending["token"], "123456")
+    assert a.import_browser_session(COOKIE_DATA, route)["id"] == "42"
 
 
 def test_catalogs_metrics_and_unknowns(tmp_path, provider):
     a = InstagramAccounts(tmp_path, provider)
-    a.connect("owner", "correct")
+    connect(a)
     first = a.fetch_page("42", "posts", True)
     assert first["loaded"] == 12 and not first["complete"]
     second = a.fetch_page("42", "posts")
@@ -155,7 +150,7 @@ def test_catalogs_metrics_and_unknowns(tmp_path, provider):
 def test_authenticated_handoff_metadata(tmp_path, provider, monkeypatch):
     from reel_mcp import instagram_accounts
     a = InstagramAccounts(tmp_path / "accounts", provider)
-    a.connect("owner", "correct")
+    connect(a)
     a.fetch_page("42", "saved", True)
     monkeypatch.setattr(instagram_accounts, "download_cdn", lambda url, out, cap: out.write(b"video"))
     dest = tmp_path / "video.mp4"
@@ -176,7 +171,7 @@ def test_cdn_rejects_untrusted_urls(url):
 
 def test_rate_limit_blocks_later_requests_and_survives_restart(tmp_path, provider, monkeypatch):
     a = InstagramAccounts(tmp_path, provider)
-    a.connect("owner", "correct")
+    connect(a)
     def limited(self):
         raise RuntimeError("HTTP 429 Too Many Requests")
     monkeypatch.setattr(Profile, "get_reels", limited)
@@ -184,17 +179,17 @@ def test_rate_limit_blocks_later_requests_and_survives_restart(tmp_path, provide
         a.fetch_page("42", "reels", True)
     assert err.value.code == "rate_limited"
     calls = []
-    monkeypatch.setattr(Loader, "login", lambda *args: calls.append(args))
+    monkeypatch.setattr(Loader, "update_cookies", lambda *args: calls.append(args))
     b = InstagramAccounts(tmp_path, provider)
     with pytest.raises(ReelError) as err:
-        b.connect("owner", "correct")
+        connect(b)
     assert err.value.code == "rate_limited" and not calls
     assert b.accounts()[0]["id"] == "42"
 
 
 def test_interrupted_scan_does_not_replace_catalog(tmp_path, provider):
     a = InstagramAccounts(tmp_path, provider)
-    a.connect("owner", "correct")
+    connect(a)
     a.fetch_page("42", "posts", True)
     b = InstagramAccounts(tmp_path, provider)
     assert not b.catalog("42", "posts")["can_continue"]
@@ -228,7 +223,7 @@ def test_resume_frozen_catalog(tmp_path, provider, monkeypatch):
     provider.FrozenNodeIterator = Frozen
     monkeypatch.setattr(Profile, "get_posts", lambda self: Iterator())
     a = InstagramAccounts(tmp_path, provider)
-    a.connect("owner", "correct")
+    connect(a)
     assert a.fetch_page("42", "posts", True)["loaded"] == 12
     b = InstagramAccounts(tmp_path, provider)
     assert b.catalog("42", "posts")["can_continue"]
@@ -239,7 +234,7 @@ def test_resume_frozen_catalog(tmp_path, provider, monkeypatch):
 
 def test_expired_session_is_not_used_for_another_fetch(tmp_path, provider, monkeypatch):
     a = InstagramAccounts(tmp_path, provider)
-    a.connect("owner", "correct")
+    connect(a)
     a.fetch_page("42", "saved", True)
     class LoginRequiredException(Exception):
         pass
@@ -272,18 +267,29 @@ def test_webui_account_to_report_pipeline(tmp_path, provider, monkeypatch, clips
     webui = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(webui)
     webui.INSTAGRAM.provider = provider
+    from test_instagram_browser import fake_launcher
+    webui.INSTAGRAM_BROWSER.launcher = fake_launcher()
     base = "http://127.0.0.1:8767"
     headers = {"Origin": base, "X-Reel-UI": "1"}
     client = TestClient(webui.app, base_url=base)
+    client.__enter__()
     try:
         # Same-origin protection also covers new GET endpoints.
         assert client.get("/instagram").status_code == 200
         assert client.get("/api/instagram/accounts", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
-        assert client.post("/api/instagram/connect", json={"username": "owner", "password": "correct"}).status_code == 403
-        response = client.post("/api/instagram/connect", headers=headers,
-                               json={"username": "owner", "password": "correct"})
+        assert client.post("/api/instagram/browser-start", json={}).status_code == 403
+        assert client.post("/api/instagram/connect", headers=headers,
+                           json={"username": "owner", "password": "correct"}).status_code == 404
+        assert client.post("/api/instagram/two-factor", headers=headers, json={}).status_code == 404
+        assert client.post("/api/instagram/browser-start", headers=headers, json={"password": "wrong"}).status_code == 404
+        start = client.post("/api/instagram/browser-start", headers=headers, json={})
+        assert start.status_code == 200, start.text
+        token = start.json()["token"]
+        assert client.get("/api/instagram/browser-status").json()["token"] == token
+        response = client.post("/api/instagram/browser-finish", headers=headers, json={"token": token})
         assert response.status_code == 200, response.text
         assert response.json()["id"] == "42"
+        assert client.get("/api/instagram/browser-status").json()["status"] == "idle"
         assert selected_account_proxy["reads"][-1] == webui.SETTINGS.data_dir
         assert "secret-cookie" not in response.text
         response = client.post("/api/instagram/42/catalog?collection=saved", headers=headers,
@@ -331,7 +337,7 @@ def test_webui_account_to_report_pipeline(tmp_path, provider, monkeypatch, clips
         assert client.get("/api/jobs/" + jid).status_code == 200
     finally:
         webui.EXEC.shutdown(wait=True)
-        client.close()
+        client.__exit__(None, None, None)
 
 
 def test_instaloader_api_contract():
@@ -360,7 +366,7 @@ def test_all_account_operations_use_current_selection(tmp_path, provider, monkey
             observed.append((name, current_proxy_url()))
             return original(*args, **kwargs)
         monkeypatch.setattr(cls, name, wrapper)
-    for method in ("login", "two_factor_login", "test_login", "load_session"):
+    for method in ("update_cookies", "test_login", "load_session"):
         track(Loader, method)
     for method in ("get_posts", "get_reels", "get_saved_posts"):
         track(Profile, method)
@@ -387,11 +393,10 @@ def test_all_account_operations_use_current_selection(tmp_path, provider, monkey
             out.write(b"video")
     monkeypatch.setattr(instagram_accounts, "download_cdn", download)
     service = InstagramAccounts(tmp_path / "accounts", provider, proxy_data_dir=tmp_path / "shared")
-    pending = service.connect("owner", "2fa")
-    assert observed == [("login", "socks5h://8.8.8.8:1080")]
-    service.verify_two_factor(pending["token"], "123456")
+    connect(service)
     assert all(route == "socks5h://8.8.8.8:1080" for _, route in observed)
-    assert ("two_factor_login", "socks5h://8.8.8.8:1080") in observed
+    assert ("update_cookies", "socks5h://8.8.8.8:1080") in observed
+    assert ("test_login", "socks5h://8.8.8.8:1080") in observed
     # Change the persisted selection (as Next Proxy would). No login again.
     observed.clear()
     selected_account_proxy["value"] = "1.1.1.1:1081"
@@ -406,7 +411,7 @@ def test_all_account_operations_use_current_selection(tmp_path, provider, monkey
     assert {name for name, _ in observed} >= {"test_login", "profile", "get_posts", "get_reels",
                                             "get_saved_posts", "post", "comments", "cdn"}
     assert sum(name == "cdn" for name, _ in observed) == 3
-    assert "login" not in {name for name, _ in observed}
+    assert "update_cookies" not in {name for name, _ in observed}
     restored = InstagramAccounts(tmp_path / "accounts", provider, proxy_data_dir=tmp_path / "shared")
     restored.check("42")
     assert ("load_session", "socks5h://1.1.1.1:1081") in observed
@@ -415,20 +420,23 @@ def test_all_account_operations_use_current_selection(tmp_path, provider, monkey
 
 def test_missing_proxy_blocks_account_network_but_preserves_local_data(tmp_path, provider, monkeypatch, selected_account_proxy):
     service = InstagramAccounts(tmp_path, provider)
-    pending = service.connect("owner", "2fa")
+    route = service.browser_login_route()
     selected_account_proxy["value"] = None
     with pytest.raises(ReelError) as err:
-        service.verify_two_factor(pending["token"], "123456")
+        service.import_browser_session(COOKIE_DATA, route)
     assert err.value.code == "proxy_required"
-    selected_account_proxy["value"] = "8.8.8.8:1080"
-    assert service.verify_two_factor(pending["token"], "123456")["id"] == "42"
+    selected_account_proxy["value"] = "1.1.1.1:1081"
+    with pytest.raises(ReelError) as err:
+        service.import_browser_session(COOKIE_DATA, route)
+    assert err.value.code == "proxy_changed"
+    assert connect(service)["id"] == "42"
     service.fetch_page("42", "saved", True)
     selected_account_proxy["value"] = None
-    monkeypatch.setattr(Loader, "login", lambda *args: pytest.fail("Direct login attempted"))
+    monkeypatch.setattr(Loader, "update_cookies", lambda *args: pytest.fail("Direct login attempted"))
     assert service.accounts()[0]["id"] == "42"
     assert service.catalog("42", "saved")["loaded"] == 2
     assert service.overview("42")["profile"]["id"] == "42"
-    for operation in (lambda: service.connect("owner", "correct"),
+    for operation in (lambda: connect(service),
                       lambda: service.check("42"),
                       lambda: service.fetch_page("42", "saved", True),
                       lambda: service.comments("42", "saved", "saved1"),
@@ -445,7 +453,7 @@ def test_missing_proxy_blocks_account_network_but_preserves_local_data(tmp_path,
 def test_selection_change_mid_operation_does_not_change_bound_route(tmp_path, provider, monkeypatch, selected_account_proxy):
     from reel_mcp import instagram_accounts
     service = InstagramAccounts(tmp_path, provider)
-    service.connect("owner", "correct")
+    connect(service)
     service.fetch_page("42", "saved", True)
     def post_from_code(ctx, code):
         assert current_proxy_url() == "socks5h://8.8.8.8:1080"
