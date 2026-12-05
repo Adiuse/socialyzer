@@ -396,17 +396,18 @@ class InstagramAccounts:
             loader = self._loader(state)
             if not refresh and old["complete"]:
                 return self.catalog(account_id, collection)
+            restart = refresh or key not in self.iterators
             try:
-                if refresh or key not in self.iterators:
+                if restart:
                     profile = self._call(lambda: self._provider().Profile.from_username(
                         loader.context, state["profile"]["username"]))
                     if str(profile.userid) != account_id:
                         raise ReelError("session_unverified", "Account identity does not match.")
-                    iterator = self._call(lambda: iter({"posts": profile.get_posts, "reels": profile.get_reels,
-                                                        "saved": profile.get_saved_posts}[collection]()))
+                    iterator = self._call(lambda: iter(getattr(profile, {"posts": "get_posts", "reels": "get_reels",
+                                                        "saved": "get_saved_posts"}[collection])()))
                     self.iterators[key] = iterator
                 iterator = self.iterators[key]
-                items = {} if refresh else {item["shortcode"]: item for item in old["items"]}
+                items = {} if restart else {item["shortcode"]: item for item in old["items"]}
                 complete = False
                 for _ in range(PAGE_SIZE):
                     try:

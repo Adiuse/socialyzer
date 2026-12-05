@@ -181,7 +181,7 @@
           <div class="brand-subtitle">Video Content Analyzer</div>
         </div>
       </div>
-      <div class="header-right">
+      <div class="header-right"><a id="instagramAccountsLink" class="btn" href="/instagram">Instagram · Accounts</a>
         <div class="language-switch" role="group" aria-label="Language" data-i18n-aria="language">
           <button type="button" id="lang-en" aria-pressed="true">EN</button>
           <button type="button" id="lang-fa" aria-pressed="false">FA</button>
@@ -348,9 +348,20 @@
     function renderHistory(entries){lastHistory=entries||[];$('history').replaceChildren();if(!entries||!entries.length){let empty=document.createElement('div');empty.className='history-empty';empty.textContent=t('noReports');$('history').append(empty);return}for(const j of entries){let b=document.createElement('button');b.type='button';const dateLocale=lang==='fa'?'fa-IR':'en-US';b.textContent=(j.summary?.username?'@'+j.summary.username:j.summary?.shortcode||j.source)+' · '+new Date(j.created_at).toLocaleString(dateLocale);b.onclick=()=>showResult(j).catch(e=>showError(e.message));$('history').append(b)}}
     async function loadHistory(){let entries=await api('/api/history');renderHistory(entries)}
     async function follow(id){clearTimeout(pollTimer);current=id;setBusy(true);try{const j=await api('/api/jobs/'+id);if(current!==id)return;progress(j);if(j.status==='running'){pollTimer=setTimeout(()=>follow(id),1000);return}setBusy(false);if(j.status==='done'){try{await showResult(j,true);await loadHistory()}catch(e){showError(e.message)}}else showError(j.message);current=null}catch(e){if(current!==id)return;showError(t('panelConnection')+e.message);pollTimer=setTimeout(()=>follow(id),3000)}}
-    $('start').onclick=async()=>{if(busy)return;showError('');setBusy(true);$('result').hidden=true;++renderSeq;progress({message:t('starting'),progress:0});try{let data={max_frames:+$('frames').value,frame_width:+$('width').value,transcribe:$('speech').checked,include_frames:$('images').checked,keep_video:$('keep').checked};if(mode==='link'){data.url=$('url').value.trim();if(!data.url)throw new Error(t('enterUrl'))}else{const f=$('video').files[0];if(!f)throw new Error(t('chooseFile'));if(f.size>maxUpload*1024*1024)throw new Error(t('fileTooLarge'));$('stage').textContent=t('uploading');const u=await api('/api/upload?filename='+encodeURIComponent(f.name),{method:'POST',headers:{...headers,'Content-Type':'application/octet-stream'},body:f});data.video_file=u.video_file}const j=await api('/api/jobs',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(data)});follow(j.id)}catch(e){setBusy(false);showError(e.message);try{const s=await api('/api/status');if(s.active)follow(s.active.id)}catch{}}};
+    const handoff=new URLSearchParams(location.search);
+    let accountSelection=null;
+    const handoffAccount=handoff.get('ig_account'),handoffCollection=handoff.get('ig_collection'),handoffCode=handoff.get('ig_code');
+    if(handoffAccount&&handoffCollection&&handoffCode){
+      accountSelection={account_id:handoffAccount,collection:handoffCollection,shortcode:handoffCode};
+      modeTo('link');$('url').value='https://www.instagram.com/p/'+handoffCode+'/';
+      const notice=document.createElement('p');notice.id='igSelection';notice.className='input-hint';notice.textContent='Connected Instagram account · '+handoffCode;
+      $('url').after(notice);
+      const clear=()=>{accountSelection=null;notice.remove();history.replaceState(null,'',location.pathname)};
+      $('url').addEventListener('input',clear,{once:true});$('fileMode').addEventListener('click',clear,{once:true});
+    }
+    $('start').onclick=async()=>{if(busy)return;showError('');setBusy(true);$('result').hidden=true;++renderSeq;progress({message:t('starting'),progress:0});try{let data={max_frames:+$('frames').value,frame_width:+$('width').value,transcribe:$('speech').checked,include_frames:$('images').checked,keep_video:$('keep').checked};if(accountSelection&&mode==='link'){data.instagram=accountSelection}else if(mode==='link'){data.url=$('url').value.trim();if(!data.url)throw new Error(t('enterUrl'))}else{const f=$('video').files[0];if(!f)throw new Error(t('chooseFile'));if(f.size>maxUpload*1024*1024)throw new Error(t('fileTooLarge'));$('stage').textContent=t('uploading');const u=await api('/api/upload?filename='+encodeURIComponent(f.name),{method:'POST',headers:{...headers,'Content-Type':'application/octet-stream'},body:f});data.video_file=u.video_file}const j=await api('/api/jobs',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(data)});follow(j.id)}catch(e){setBusy(false);showError(e.message);try{const s=await api('/api/status');if(s.active)follow(s.active.id)}catch{}}};
     async function boot(){try{const s=await api('/api/status');healthState='localOnline';$('health').textContent=t(healthState);$('health').style.color='var(--green)';maxUpload=s.max_upload_mb;renderConfig(s);await loadHistory();if(s.active)follow(s.active.id)}catch(e){healthState='offline';$('health').textContent=t(healthState);$('health').style.color='var(--red)';showError(e.message)}}
-    applyLanguage(lang);boot();
+    applyLanguage(lang);boot().then(async()=>{const report=handoff.get('report');if(report&&/^[0-9a-f]{32}$/.test(report)){try{await showResult(await api('/api/jobs/'+report));$('result').scrollIntoView()}catch(e){showError(e.message)}}if(accountSelection)$('start').scrollIntoView({block:'center'})});
   </script>
   <script>
     (function(){

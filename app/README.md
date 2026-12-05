@@ -255,3 +255,37 @@ reel-breakdown/    mcp-use MCP App (TypeScript): analyse-reel tool + React view;
 ## License
 
 [MIT](LICENSE)
+
+
+## Connected Instagram accounts (local WebUI)
+
+Install the account provider into the existing virtual environment:
+
+    cd /mnt/oscartv-bitmagnet-disk/instagram-mcp
+    .venv/bin/python -m pip install -e './app[instagram]'
+    bash webui/start.sh
+
+Open http://127.0.0.1:8767/instagram or use the Instagram Accounts link in the analyzer.
+Connect with your Instagram username and password (and verification code when required).
+Sessions are saved locally as private JSON, under data/instagram_accounts, not in Git.
+Passwords are not persisted. Disconnect removes the local session and catalog, not old reports.
+Check / refresh profile validates the session and records one profile snapshot per UTC day.
+Security checkpoints must be completed in Instagram; there is no automated bypass.
+
+Overview reports statistics for loaded own content only. Posts, Reels and Saved are paginated;
+refresh starts a new scan, load more continues it, and search/sort operates on fetched content.
+An interrupted process requires restarting an incomplete scan. Missing metrics remain unknown.
+Posts and reels can overlap and are reported separately. Private Insights (reach, watch time, etc.)
+are not inferred. Profile growth is recorded from the first connection onward.
+
+Cards show thumbnails, caption, creator, available metrics and comments on demand.
+Analyze transfers the selected account/content reference to the existing analyzer; click Start
+with the desired options. The server validates the reference against the account catalog,
+retrieves the video using that account, and passes it with metadata to the shared analysis engine.
+No whole video is downloaded while browsing. Original video retention follows the existing option.
+Images/carousels can be browsed but are not passed to the video analyzer.
+Reports are linked to account and shortcode. Account sessions never use the public SOCKS5 pool.
+This feature uses a third-party Instagram client; live endpoint compatibility, including saved
+content and Reels, must be checked with a real account. Rate limits and access denials are not bypassed.
+
+Local tests: from app, run python -m pytest tests/test_instagram_accounts.py.
