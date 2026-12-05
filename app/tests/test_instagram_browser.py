@@ -211,9 +211,10 @@ def test_real_chromium_uses_selected_socks5_and_remote_dns():
             try:
                 context = await browser.new_context(ignore_https_errors=False)
                 page = await context.new_page()
-                with pytest.raises(playwright.Error):
+                with pytest.raises(playwright.Error) as err:
                     await page.goto("https://www.instagram.com/accounts/login/", timeout=8000)
-                assert ("www.instagram.com", 443) in seen
+                assert ("www.instagram.com", 443) in seen, str(err.value)
+                assert "ERR_SOCKS_CONNECTION_FAILED" in str(err.value)
                 # A private temporary context starts without user cookies.
                 assert await context.cookies() == []
             finally:

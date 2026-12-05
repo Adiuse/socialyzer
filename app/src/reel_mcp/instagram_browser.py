@@ -25,7 +25,9 @@ def browser_options(route, *, headless=False, sandbox=True):
         "chromium_sandbox": sandbox,
         "proxy": {"server": "socks5://" + parts.netloc, "bypass": "<-loopback>"},
         "args": [
-            "--host-resolver-rules=MAP * ~NOTFOUND",
+            # Exclude the proxy itself from the DNS guard; Chromium's
+            # host resolver also processes literal-IP proxy endpoints.
+            f"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE {parts.hostname}",
             "--disable-quic",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--disable-background-networking",
