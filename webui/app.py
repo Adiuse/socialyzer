@@ -9,7 +9,7 @@ from typing import Any
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, FileResponse, PlainTextResponse
+from starlette.responses import JSONResponse, FileResponse, PlainTextResponse, Response
 from starlette.routing import Route
 from PIL import Image, ImageOps, ImageDraw
 from reel_mcp.config import load_settings
@@ -18,6 +18,7 @@ from reel_mcp.sources import resolve_media
 from reel_mcp.providers.user_file import new_upload_path
 from reel_mcp.urls import parse_media_url
 from reel_mcp import analysis, media as mx, proxy_pool
+from reel_mcp.instagram_accounts import InstagramAccounts
 
 ROOT = Path(os.environ['MCP_ROOT']).resolve()
 PORT = 8767
@@ -25,6 +26,7 @@ REPORTS = ROOT / 'reports'
 REPORTS.mkdir(mode=0o700, parents=True, exist_ok=True)
 SETTINGS = replace(load_settings(), meta_access_token=None)
 SETTINGS.ensure_dirs()
+INSTAGRAM = InstagramAccounts(ROOT / 'data' / 'instagram_accounts')
 UI = Path(__file__).resolve().parent
 LOG = logging.getLogger('reel_ui')
 LOCK = threading.RLock()
@@ -108,7 +110,11 @@ def work(job, url, video_file, opts):
     try:
         staging.mkdir(mode=0o700)
         update(job,.02,'Retrieving video (proxy checks / download if needed)')
-        source=resolve_media(url,video_file,SETTINGS)
+        instagram=opts.get('instagram')
+        if instagram:
+            source=INSTAGRAM.fetch_video(instagram['account_id'],instagram['collection'],instagram['shortcode'],staging/'.source.mp4',SETTINGS)
+        else:
+            source=resolve_media(url,video_file,SETTINGS)
         tech=mx.probe(source.video_path)
         duration=float(tech['duration_s'])
         if not math.isfinite(duration) or duration<=0 or duration>SETTINGS.max_duration_s:
@@ -118,6 +124,8 @@ def work(job, url, video_file, opts):
         report,frames=analysis.analyse(source,SETTINGS,max_frames=opts['max_frames'],frame_width=opts['frame_width'],transcribe=opts['transcribe'],include_frames=opts['include_frames'],progress=lambda p,m:update(job,p,m))
         update(job,.97,'Saving report, frames and ZIP')
         report,files=write_outputs(staging,report,frames,source.video_path,opts['keep_video'])
+        if instagram:
+            source.video_path.unlink(missing_ok=True)
         if opts['transcribe'] and report.get('audio',{}).get('present') and not report.get('audio',{}).get('transcript',{}).get('available'):
             job['warning']='Transcription unavailable; inspect the report and server logs.'
         meta=report.get('metadata',{}); pace=report.get('editing',{}).get('pace',{}); tech=report.get('technical',{})
@@ -204,18 +212,22 @@ async def start(request):
         data=json.loads(raw)
         if not isinstance(data,dict): raise ValueError('Expected JSON object')
         url=data.get('url') or None; video_file=data.get('video_file') or None
-        if bool(url)==bool(video_file): raise ValueError('Select exactly one link or uploaded video.')
+        instagram=data.get('instagram')
+        if sum((bool(url),bool(video_file),instagram is not None))!=1: raise ValueError('Select exactly one link, uploaded video or connected account video.')
+        if instagram is not None:
+            if not isinstance(instagram,dict) or set(instagram)!={'account_id','collection','shortcode'} or not all(isinstance(v,str) for v in instagram.values()): raise ValueError('Invalid Instagram content reference.')
+            selected=await asyncio.to_thread(INSTAGRAM.validate_video,instagram['account_id'],instagram['collection'],instagram['shortcode'])
         if url:
             if not isinstance(url,str) or len(url)>2048: raise ValueError('Invalid URL')
             url=parse_media_url(url).url
         if video_file and (not isinstance(video_file,str) or Path(video_file).name!=video_file or len(video_file)>100): raise ValueError('Invalid upload name')
-        opts={'max_frames':data.get('max_frames',12),'frame_width':data.get('frame_width',512),'transcribe':data.get('transcribe',True),'include_frames':data.get('include_frames',True),'keep_video':data.get('keep_video',False)}
+        opts={'max_frames':data.get('max_frames',12),'frame_width':data.get('frame_width',512),'transcribe':data.get('transcribe',True),'include_frames':data.get('include_frames',True),'keep_video':data.get('keep_video',False),'instagram':instagram}
         if type(opts['max_frames']) is not int or not 1<=opts['max_frames']<=16 or type(opts['frame_width']) is not int or opts['frame_width'] not in (256,384,512,768,1024): raise ValueError('Invalid frame settings')
         if any(type(opts[k]) is not bool for k in ('transcribe','include_frames','keep_video')): raise ValueError('Invalid options')
     except (ValueError,TypeError,ReelError) as e: return respond({'error':str(e)},400)
     with LOCK:
         if ACTIVE: return respond({'error':'Another analysis is running','id':ACTIVE['id']},409)
-        job={'id':uuid.uuid4().hex,'status':'running','progress':0,'message':'Queued','created_at':now(),'source':url or video_file,'elapsed_s':0,'_start':time.monotonic()}
+        job={'id':uuid.uuid4().hex,'status':'running','progress':0,'message':'Queued','created_at':now(),'source':url or video_file or selected['url'],'instagram':instagram,'elapsed_s':0,'_start':time.monotonic()}
         ACTIVE=job; FAILED=None
         EXEC.submit(work,job,url,video_file,opts)
         return respond(public_job(job),202)
@@ -229,7 +241,80 @@ async def download(request):
         return FileResponse(path,media_type='image/jpeg' if name.endswith('.jpg') else 'text/plain; charset=utf-8')
     return FileResponse(path,filename=path.name)
 
-app=Starlette(routes=[Route('/',home),Route('/api/status',status),Route('/api/proxies',proxy_status),Route('/api/proxies/refresh',proxy_refresh,methods=['POST']),Route('/api/proxies/next',proxy_next,methods=['POST']),Route('/api/history',history),Route('/api/jobs/{jid}',get_job),Route('/api/upload',upload,methods=['POST']),Route('/api/jobs',start,methods=['POST']),Route('/api/files/{jid}/{name:path}',download)])
+
+async def instagram_page(request):
+    return FileResponse(UI / 'instagram.html', media_type='text/html; charset=utf-8')
+
+async def instagram_request(request):
+    """The existing local-only middleware protects all account mutations."""
+    operation=request.path_params['operation']
+    account_id=request.path_params.get('account_id')
+    try:
+        if request.method=='POST':
+            raw=bytearray()
+            async for chunk in request.stream():
+                raw.extend(chunk)
+                if len(raw)>16384: return respond({'error':'Request too large'},413)
+            data=json.loads(raw or b'{}')
+            if not isinstance(data,dict): raise ValueError('Expected JSON object')
+        else:
+            data={}
+        args=request.query_params
+        collection=args.get('collection')
+        shortcode=args.get('shortcode')
+        refresh=data.get('refresh',False)
+        if type(refresh) is not bool: raise ValueError('Invalid refresh value')
+        if operation=='accounts' and request.method=='GET' and account_id is None:
+            result=await asyncio.to_thread(INSTAGRAM.accounts)
+        elif operation=='connect' and request.method=='POST' and account_id is None:
+            result=await asyncio.to_thread(INSTAGRAM.connect,data.get('username'),data.get('password'))
+        elif operation=='two-factor' and request.method=='POST' and account_id is None:
+            result=await asyncio.to_thread(INSTAGRAM.verify_two_factor,data.get('token'),data.get('code'))
+        elif operation=='cancel' and request.method=='POST' and account_id is None:
+            await asyncio.to_thread(INSTAGRAM.cancel,data.get('token'))
+            result={'ok':True}
+        elif account_id is None:
+            return respond({'error':'Not found'},404)
+        elif operation=='check' and request.method=='POST':
+            result=await asyncio.to_thread(INSTAGRAM.check,account_id)
+        elif operation=='disconnect' and request.method=='POST':
+            await asyncio.to_thread(INSTAGRAM.disconnect,account_id)
+            result={'ok':True}
+        elif operation=='overview' and request.method=='GET':
+            result=await asyncio.to_thread(INSTAGRAM.overview,account_id)
+        elif operation=='catalog' and request.method=='GET':
+            result=await asyncio.to_thread(INSTAGRAM.catalog,account_id,collection)
+            # A report is linked to the exact account and media, not just its URL.
+            analyzed={}
+            for folder in REPORTS.iterdir():
+                if folder.is_dir() and (manifest:=safe_manifest(folder.name)):
+                    ref=manifest.get('instagram') or {}
+                    if ref.get('account_id')==account_id and manifest.get('status')=='done':
+                        code=ref.get('shortcode')
+                        if code and (code not in analyzed or manifest.get('created_at','')>analyzed[code][0]):
+                            analyzed[code]=(manifest.get('created_at',''),manifest['id'])
+            for item in result['items']:
+                item['report_id']=analyzed.get(item['shortcode'],('',None))[1]
+        elif operation=='catalog' and request.method=='POST':
+            result=await asyncio.to_thread(INSTAGRAM.fetch_page,account_id,collection,refresh)
+        elif operation=='comments' and request.method=='POST':
+            result=await asyncio.to_thread(INSTAGRAM.comments,account_id,collection,shortcode,refresh)
+        elif operation=='thumbnail' and request.method=='GET':
+            content=await asyncio.to_thread(INSTAGRAM.thumbnail,account_id,collection,shortcode)
+            return Response(content,media_type='image/jpeg')
+        else:
+            return respond({'error':'Not found'},404)
+        return respond(result)
+    except ReelError as exc:
+        status=429 if exc.code=='rate_limited' else 404 if exc.code in ('account_not_found','content_not_found','not_found') else 400
+        return respond({'error':exc.message,'code':exc.code},status)
+    except (ValueError,TypeError):
+        return respond({'error':'Invalid Instagram request'},400)
+    except Exception:
+        # Never log or return upstream exceptions or request bodies for account endpoints.
+        return respond({'error':'Local Instagram operation failed','code':'internal_error'},500)
+
+app=Starlette(routes=[Route('/',home),Route('/instagram',instagram_page),Route('/api/instagram/{operation}',instagram_request,methods=['GET','POST']),Route('/api/instagram/{account_id}/{operation}',instagram_request,methods=['GET','POST']),Route('/api/status',status),Route('/api/proxies',proxy_status),Route('/api/proxies/refresh',proxy_refresh,methods=['POST']),Route('/api/proxies/next',proxy_next,methods=['POST']),Route('/api/history',history),Route('/api/jobs/{jid}',get_job),Route('/api/upload',upload,methods=['POST']),Route('/api/jobs',start,methods=['POST']),Route('/api/files/{jid}/{name:path}',download)])
 
 async def local_only(request,call_next):
     if request.headers.get('host','') not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}'):
