@@ -101,10 +101,16 @@ def browser_options(route, *, headless=False, sandbox=True):
         "headless": headless,
         "chromium_sandbox": sandbox,
         "proxy": {"server": "socks5://" + parts.netloc, "bypass": "<-loopback>"},
-        # Playwright disables Chrome background networking by default. Remove
-        # only that flag so Google Account / Password Manager sync and passkey
-        # handoff can work; all browser traffic still uses the selected proxy.
-        "ignore_default_args": ["--disable-background-networking"],
+        # Restore Chrome's normal account/passkey behavior. Playwright's
+        # automation defaults disable background networking and sync, force a
+        # basic password store, and expose automation mode. Remove only those
+        # switches; proxy, DNS and WebRTC protections below remain enforced.
+        "ignore_default_args": [
+            "--disable-background-networking",
+            "--disable-sync",
+            "--password-store=basic",
+            "--enable-automation",
+        ],
         "args": [
             # Exclude the proxy itself from the DNS guard; Chrome's host
             # resolver also processes literal-IP proxy endpoints.
