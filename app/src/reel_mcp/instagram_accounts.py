@@ -277,8 +277,19 @@ class InstagramAccounts:
     def _new_loader(self):
         provider = self._provider()
         install_instaloader_transport(provider)
-        return provider.Instaloader(quiet=True, max_connection_attempts=1,
-                                   request_timeout=30, fatal_status_codes=[401, 403, 429])
+        options = {
+            "quiet": True,
+            "max_connection_attempts": 1,
+            "request_timeout": 30,
+            "fatal_status_codes": [401, 403, 429],
+        }
+        # Browser-exported cookies are bound to the browser's User-Agent.
+        # Allow the local operator to supply the exact Chrome UA used to obtain
+        # the cookies instead of Instaloader's unrelated bundled default.
+        user_agent = os.environ.get("REEL_INSTAGRAM_USER_AGENT", "").strip()
+        if user_agent:
+            options["user_agent"] = user_agent
+        return provider.Instaloader(**options)
 
     def _cooldown(self):
         try:
