@@ -83,9 +83,10 @@ async function verifyChromeProfile(currentBrowser, expectedProfile) {
   }
 }
 
-async function ensureInstagramPage(focus = false) {
+async function ensureInstagramPage(focus = false, expectedProfile = null) {
   return await withPageLock(async () => {
     const currentBrowser = await ensureBrowser();
+    if (expectedProfile) await verifyChromeProfile(currentBrowser, expectedProfile);
     if (!page || page.isClosed()) {
       const pages = await currentBrowser.pages();
       page = pages.find((candidate) => candidate.url() === ORIGIN + "/") || await currentBrowser.newPage();
@@ -102,13 +103,12 @@ async function ensureInstagramPage(focus = false) {
 
 async function openInstagram(request) {
   const currentBrowser = await ensureBrowser();
-  await verifyChromeProfile(currentBrowser, request.expected_profile);
-  const activePage = await ensureInstagramPage(true);
+  const activePage = await ensureInstagramPage(true, request.expected_profile);
   return {connected: currentBrowser.connected === true, page_url: activePage.url()};
 }
 
-async function viewerId() {
-  const activePage = await ensureInstagramPage(false);
+async function viewerId(request) {
+  const activePage = await ensureInstagramPage(false, request.expected_profile);
   return await withPageLock(async () => {
     const response = await activePage.goto(ORIGIN + "/", {waitUntil: "domcontentloaded", timeout: 45000});
     const currentUrl = activePage.url();
@@ -176,7 +176,7 @@ async function fetchFromBrowser(request) {
     try { if (new URL(referer).origin !== ORIGIN) fail("browser_invalid_request", "request_validation"); }
     catch { fail("browser_invalid_request", "request_validation"); }
   }
-  const activePage = await ensureInstagramPage(false);
+  const activePage = await ensureInstagramPage(false, request.expected_profile);
   if (method === "GET" && parsed.pathname === "/" && !parsed.search) {
     return await fetchDocumentNavigation(activePage, parsed.href);
   }
@@ -235,9 +235,8 @@ async function dispatch(request) {
     case "open_instagram":
       return await openInstagram(request);
     case "viewer_id":
-      return await viewerId();
+      return await viewerId(request);
     case "fetch":
-      if (!browser?.connected) fail("browser_session_lost", "fetch");
       return await fetchFromBrowser(request);
     case "shutdown":
       closing = true;
