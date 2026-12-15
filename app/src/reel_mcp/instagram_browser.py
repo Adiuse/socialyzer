@@ -211,7 +211,7 @@ class BrowserSessionManager:
         except BrowserBridgeError:
             raise ReelError("browser_identity_unavailable", "Could not read the signed-in identity from the Instagram page in Chrome.") from None
         value = result.get("viewer_id")
-        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,24}", value):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,24}", value) or value == "0":
             raise ReelError(
                 "browser_not_logged_in",
                 "Instagram is not signed in within the selected Chrome profile. Sign in there, then connect again.",
