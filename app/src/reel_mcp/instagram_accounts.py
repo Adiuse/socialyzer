@@ -519,7 +519,7 @@ class InstagramAccounts:
                 if profile["id"] != account_id:
                     raise ReelError("session_unverified", "Session identity does not match the connected account.")
             except ReelError as exc:
-                if exc.code not in ("rate_limited", "instagram_unavailable", "proxy_required", "proxy_connection_failed"):
+                if exc.code not in ("rate_limited", "instagram_unavailable", "proxy_required", "proxy_connection_failed", "chrome_route_unsupported"):
                     state["status"] = "unverified"
                     state["checked_at"] = utc_now()
                     self._write(state)
