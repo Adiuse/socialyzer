@@ -9,7 +9,7 @@ const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const ALLOWED_METHODS = new Set(["GET", "POST", "HEAD"]);
 const FORBIDDEN_HEADERS = new Set([
   "cookie", "user-agent", "host", "origin", "referer", "content-length",
-  "connection", "accept-encoding", "transfer-encoding", "upgrade",
+  "connection", "accept-encoding", "accept-language", "transfer-encoding", "upgrade",
   "proxy-authorization", "proxy-connection"
 ]);
 
@@ -200,7 +200,7 @@ async function fetchFromBrowser(request) {
         body = bytes;
       }
       const options = {
-        method, headers: outgoing, body,
+        method, mode: "same-origin", headers: outgoing, body,
         credentials: "include", cache: "no-store", redirect: "manual",
       };
       if (referer) options.referrer = referer;
