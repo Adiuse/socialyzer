@@ -52,6 +52,94 @@ def private_json(path, value):
         Path(tmp).unlink(missing_ok=True)
 
 
+COOKIE_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+COOKIE_MAX_BYTES = 32768
+COOKIE_MAX_COUNT = 128
+
+
+def _instagram_cookie_domain(value):
+    if not isinstance(value, str):
+        return False
+    domain = value.strip().lower().lstrip(".")
+    return domain == "instagram.com" or domain.endswith(".instagram.com")
+
+
+def parse_instagram_cookies(raw):
+    """Parse a user-supplied Instagram Cookie header, JSON export, or Netscape file."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ReelError("invalid_cookie_format", "Paste an Instagram Cookie header or cookie export.")
+    if len(raw.encode("utf-8")) > COOKIE_MAX_BYTES:
+        raise ReelError("invalid_cookie_format", "The cookie data is too large (maximum 32 KiB).")
+
+    text = raw.strip()
+    cookies = {}
+    priorities = {}
+
+    def add(name, value, priority=0):
+        if not isinstance(name, str) or not COOKIE_NAME.fullmatch(name):
+            return
+        if not isinstance(value, str) or not value or len(value) > 8192:
+            return
+        if any(ord(char) < 0x20 or ord(char) == 0x7f for char in value):
+            return
+        if name not in cookies or priority >= priorities[name]:
+            cookies[name] = value
+            priorities[name] = priority
+        if len(cookies) > COOKIE_MAX_COUNT:
+            raise ReelError("invalid_cookie_format", "The cookie export contains too many entries.")
+
+    if text.startswith("{") or text.startswith("["):
+        try:
+            exported = json.loads(text)
+        except (ValueError, TypeError):
+            raise ReelError("invalid_cookie_format", "The JSON cookie export is invalid.") from None
+        if isinstance(exported, list):
+            entries = exported
+        elif isinstance(exported, dict) and isinstance(exported.get("cookies"), list):
+            entries = exported["cookies"]
+        elif isinstance(exported, dict) and isinstance(exported.get("cookies"), dict):
+            entries = [{"name": name, "value": value}
+                       for name, value in exported["cookies"].items()]
+        elif isinstance(exported, dict):
+            entries = [{"name": name, "value": value}
+                       for name, value in exported.items()
+                       if name not in ("url", "domain", "path", "storeId")]
+        else:
+            raise ReelError("invalid_cookie_format", "The JSON cookie export must be an object or array.")
+        for entry in entries:
+            if not isinstance(entry, dict) or not _instagram_cookie_domain(entry.get("domain", "instagram.com")):
+                continue
+            add(entry.get("name"), entry.get("value"),
+                1 if entry.get("path", "/") == "/" else 0)
+    elif (text.startswith("# Netscape HTTP Cookie File")
+          or any(line.count("\t") >= 6 for line in text.splitlines())):
+        for line in text.splitlines():
+            if not line.strip() or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+                continue
+            fields = line.split("\t")
+            if len(fields) != 7:
+                continue
+            domain = fields[0]
+            if domain.startswith("#HttpOnly_"):
+                domain = domain[len("#HttpOnly_"):]
+            if not _instagram_cookie_domain(domain):
+                continue
+            add(fields[5], fields[6], 1 if fields[2] == "/" else 0)
+    else:
+        header = re.sub(r"(?im)^\\s*cookie\\s*:\\s*", "", text)
+        for pair in re.split(r"[;\\r\\n]+", header):
+            name, separator, value = pair.strip().partition("=")
+            if separator:
+                add(name.strip(), value.strip())
+
+    if not cookies.get("sessionid") or not cookies.get("csrftoken"):
+        raise ReelError("browser_not_logged_in",
+                        "The pasted data must include Instagram's sessionid and csrftoken cookies.")
+    if cookies.get("ds_user_id") and not ACCOUNT.fullmatch(cookies["ds_user_id"]):
+        raise ReelError("invalid_cookie_format", "The Instagram ds_user_id cookie is invalid.")
+    return cookies
+
+
 def cdn_url(url):
     if not isinstance(url, str):
         raise ReelError("media_unavailable", "Instagram did not provide a media URL.")
@@ -339,21 +427,29 @@ class InstagramAccounts:
         with self.lock:
             self._pause()
 
+    def import_cookie_text(self, raw):
+        """Import a manually exported Instagram cookie set through the selected route."""
+        cookies = parse_instagram_cookies(raw)
+        expected_proxy = self.browser_login_route()
+        return self.import_browser_session(cookies, expected_proxy)
+
     def import_browser_session(self, cookies, expected_proxy):
-        """Accept cookies only from the isolated, explicitly authorized login window."""
+        """Verify and persist an explicitly user-supplied Instagram cookie set."""
         if (not isinstance(cookies, dict) or not all(isinstance(k, str) and isinstance(v, str)
                 for k, v in cookies.items()) or not cookies.get("sessionid")
-                or not cookies.get("csrftoken") or not ACCOUNT.fullmatch(cookies.get("ds_user_id", ""))):
-            raise ReelError("browser_not_logged_in", "Sign in to Instagram in the opened browser, then finish the connection.")
+                or not cookies.get("csrftoken")
+                or (cookies.get("ds_user_id") and not ACCOUNT.fullmatch(cookies["ds_user_id"]))):
+            raise ReelError("browser_not_logged_in", "The supplied data does not contain a valid Instagram session.")
         with self.lock, self._network_route() as route:
             if route != expected_proxy:
-                raise ReelError("proxy_changed", "The selected proxy changed. Start a new browser connection.")
+                raise ReelError("proxy_changed", "The selected proxy changed. Import the cookies again.")
             loader = self._new_loader()
-            # This is the same cookie import flow used by Instaloader's browser
-            # import command. No password, OTP or browser profile is read.
+            # Cookie values stay in memory until Instaloader verifies the identity;
+            # only the resulting local session is persisted with private file permissions.
             self._call(lambda: loader.context.update_cookies(cookies))
             profile = self._verified_profile(loader)
-            if profile["id"] != cookies["ds_user_id"]:
+            expected_id = cookies.get("ds_user_id")
+            if expected_id and profile["id"] != expected_id:
                 raise ReelError("session_unverified", "Instagram returned a different account identity.")
             loader.context.username = profile["username"]
             return self._store_profile(loader, profile)
