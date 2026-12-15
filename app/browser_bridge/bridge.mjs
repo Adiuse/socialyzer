@@ -113,7 +113,7 @@ async function viewerId(request) {
     const response = await activePage.goto(ORIGIN + "/", {waitUntil: "domcontentloaded", timeout: 45000});
     const currentUrl = activePage.url();
     if (/\/accounts\/login/i.test(currentUrl)) return {viewer_id: null, login_required: true};
-    const html = await activePage.content();
+    const html = response ? await response.text() : await activePage.content();
     const match = html.match(/"IG_USER_EIMU"\s*:\s*"?([0-9]{1,24})/);
     return {viewer_id: match ? match[1] : null, login_required: false,
             status: response ? response.status() : 200};
@@ -142,10 +142,12 @@ async function fetchDocumentNavigation(activePage, url) {
       }
     }
     const finalUrl = activePage.url();
-    const html = await activePage.content();
+    const html = response ? await response.text() : await activePage.content();
     const login = /\/accounts\/login/i.test(finalUrl);
-    const headers = {};
-    if (login) headers.location = finalUrl;
+    const rawHeaders = response ? response.headers() : {};
+    const headers = Object.entries(rawHeaders)
+      .filter(([name]) => !["set-cookie", "set-cookie2"].includes(name.toLowerCase()));
+    if (login) headers.push(["location", finalUrl]);
     const body = Buffer.from(html, "utf8");
     if (body.byteLength > MAX_BODY_BYTES) fail("browser_response_too_large", "document_navigation");
     return {
