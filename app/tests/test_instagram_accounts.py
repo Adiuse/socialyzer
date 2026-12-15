@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import json
 import pytest
 
-from reel_mcp.instagram_accounts import InstagramAccounts, metrics, cdn_url
+from reel_mcp.instagram_accounts import InstagramAccounts, metrics, cdn_url, parse_instagram_cookies
 from reel_mcp.errors import ReelError
 from reel_mcp.config import Settings
 from reel_mcp import proxy_pool
@@ -28,6 +28,66 @@ COOKIE_DATA = {"sessionid": "secret-cookie", "csrftoken": "fake-csrf", "ds_user_
 
 def connect(service):
     return service.import_browser_session(COOKIE_DATA, service.browser_login_route())
+
+
+def test_parse_manual_cookie_header():
+    raw = "Cookie: sessionid=secret-cookie; csrftoken=fake-csrf; ds_user_id=42; mid=example"
+    assert parse_instagram_cookies(raw) == {
+        "sessionid": "secret-cookie", "csrftoken": "fake-csrf",
+        "ds_user_id": "42", "mid": "example",
+    }
+
+
+def test_parse_chrome_json_cookie_export_filters_other_domains():
+    raw = json.dumps([
+        {"name": "sessionid", "value": "secret-cookie", "domain": ".instagram.com", "path": "/"},
+        {"name": "csrftoken", "value": "fake-csrf", "domain": ".instagram.com", "path": "/"},
+        {"name": "ds_user_id", "value": "42", "domain": "www.instagram.com", "path": "/"},
+        {"name": "c_user", "value": "facebook-cookie", "domain": ".facebook.com", "path": "/"},
+    ])
+    cookies = parse_instagram_cookies(raw)
+    assert cookies == {
+        "sessionid": "secret-cookie", "csrftoken": "fake-csrf", "ds_user_id": "42",
+    }
+    assert "c_user" not in cookies
+
+
+def test_parse_netscape_cookie_export():
+    raw = "\n".join([
+        "# Netscape HTTP Cookie File",
+        "#HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tsecret-cookie",
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tfake-csrf",
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tds_user_id\t42",
+        ".facebook.com\tTRUE\t/\tTRUE\t0\tc_user\tfacebook-cookie",
+    ])
+    assert parse_instagram_cookies(raw) == {
+        "sessionid": "secret-cookie", "csrftoken": "fake-csrf", "ds_user_id": "42",
+    }
+
+
+def test_parse_cookie_header_requires_instagram_session_cookies():
+    with pytest.raises(ReelError) as err:
+        parse_instagram_cookies("mid=example; ig_did=example")
+    assert err.value.code == "browser_not_logged_in"
+    with pytest.raises(ReelError) as err:
+        parse_instagram_cookies("not a cookie")
+    assert err.value.code == "browser_not_logged_in"
+    with pytest.raises(ReelError) as err:
+        parse_instagram_cookies("x" * 32769)
+    assert err.value.code == "invalid_cookie_format"
+
+
+def test_manual_cookie_import_verifies_and_persists_session(tmp_path, provider):
+    service = InstagramAccounts(tmp_path, provider)
+    result = service.import_cookie_text(
+        "sessionid=secret-cookie; csrftoken=fake-csrf"
+    )
+    assert result["id"] == "42"
+    assert result["status"] == "connected"
+    assert service.accounts()[0]["id"] == "42"
+    saved = json.loads((tmp_path / "42" / "account.json").read_text())
+    assert saved["session"]["sessionid"] == "secret-cookie"
+    assert "secret-cookie" not in json.dumps(service.accounts())
 
 
 def item(code, owner=42, video=True):
