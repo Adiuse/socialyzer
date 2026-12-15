@@ -207,7 +207,7 @@ class BrowserSessionManager:
 
     def viewer_id(self):
         try:
-            result = self.call("viewer_id", timeout=45)
+            result = self.call("viewer_id", timeout=45, expected_profile=str(chrome_profile_path()))
         except BrowserBridgeError:
             raise ReelError("browser_identity_unavailable", "Could not read the signed-in identity from the Instagram page in Chrome.") from None
         value = result.get("viewer_id")
@@ -223,6 +223,7 @@ class BrowserSessionManager:
             return self.call(
                 "fetch", timeout=timeout, url=url, method=method,
                 headers=headers, body_base64=body_base64, referer=referer,
+                expected_profile=str(chrome_profile_path()),
             )
         except BrowserBridgeError as exc:
             if exc.code in ("browser_session_lost", "browser_connection_unavailable", "browser_bridge_exited"):
