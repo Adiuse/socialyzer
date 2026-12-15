@@ -6,6 +6,12 @@ import {fail, safeCode, safeErrorType, safeStage} from "./diagnostics.mjs";
 const ORIGIN = "https://www.instagram.com";
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
+const ASBD_ID = "359341";
+let webSessionId = makeWebSessionId();
+
+function makeWebSessionId() {
+  return [0, 0, 0].map(() => Math.random().toString(36).slice(2, 8).padEnd(6, "0")).join(":");
+}
 const ALLOWED_METHODS = new Set(["GET", "POST", "HEAD"]);
 const FORBIDDEN_HEADERS = new Set([
   "cookie", "user-agent", "host", "origin", "referer", "content-length",
@@ -90,6 +96,12 @@ async function ensureInstagramPage(focus = false, expectedProfile = null) {
     if (!page || page.isClosed()) {
       const pages = await currentBrowser.pages();
       page = pages.find((candidate) => candidate.url() === ORIGIN + "/") || await currentBrowser.newPage();
+    }
+    if (!page.__socialyzerSessionHook) {
+      page.on("framenavigated", (frame) => {
+        if (frame === page.mainFrame()) webSessionId = makeWebSessionId();
+      });
+      page.__socialyzerSessionHook = true;
     }
     await page.setCacheEnabled(false);
     let sameOrigin = false;
@@ -187,7 +199,7 @@ async function fetchFromBrowser(request) {
     return await fetchDocumentNavigation(activePage, parsed.href);
   }
   try {
-    return await activePage.evaluate(async ({url, method, headers, bodyBase64, referer, maxBytes}) => {
+    return await activePage.evaluate(async ({url, method, headers, bodyBase64, referer, maxBytes, webSessionId}) => {
       const outgoing = {...headers};
       const csrf = document.cookie.split(";").map((part) => part.trim())
         .find((part) => part.startsWith("csrftoken="));
@@ -197,6 +209,11 @@ async function fetchFromBrowser(request) {
           if (key.toLowerCase() === "x-csrftoken") delete outgoing[key];
         }
       }
+      // Match the current Instagram web request profile without exporting
+      // cookies: CSRF stays in-page; claim and per-page session ID stay in Chrome.
+      outgoing["x-asbd-id"] = "359341";
+      outgoing["x-web-session-id"] = webSessionId;
+      outgoing["x-ig-www-claim"] = sessionStorage.getItem("www-claim-v2") || "0";
       let body;
       if (bodyBase64) {
         const binary = atob(bodyBase64);
@@ -205,11 +222,15 @@ async function fetchFromBrowser(request) {
         body = bytes;
       }
       const options = {
-        method, mode: "same-origin", headers: outgoing, body,
+        method, mode: "cors", headers: outgoing, body,
         credentials: "include", cache: "no-store", redirect: "manual",
       };
       if (referer) options.referrer = referer;
       const response = await fetch(url, options);
+      const nextClaim = response.headers.get("x-ig-set-www-claim");
+      if (nextClaim) {
+        try { sessionStorage.setItem("www-claim-v2", nextClaim); } catch {}
+      }
       const bytes = new Uint8Array(await response.arrayBuffer());
       if (bytes.byteLength > maxBytes) throw new Error("browser_response_too_large");
       let binary = "";
@@ -225,6 +246,7 @@ async function fetchFromBrowser(request) {
       };
     }, {
       url: parsed.href, method, headers, bodyBase64, referer, maxBytes: MAX_BODY_BYTES,
+      webSessionId,
     });
   } catch (error) {
     if (String(error?.message || "").includes("browser_response_too_large")) {
