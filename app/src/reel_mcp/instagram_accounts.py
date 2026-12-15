@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from .errors import ReelError
 from .instagram_transport import InstagramCDNSession, install_instaloader_transport
 from .instagram_proxy import instagram_proxy_route, resolve_route
+from .instagram_browser import manager as browser_manager, validate_attached_chrome_route
 from .providers.base import ReelMedia
 
 ACCOUNT = re.compile(r"[0-9]{1,24}")
@@ -255,12 +256,13 @@ def metrics(items, followers):
 
 
 class InstagramAccounts:
-    def __init__(self, directory, provider=None, *, proxy_data_dir=None):
+    def __init__(self, directory, provider=None, *, proxy_data_dir=None, browser=None):
         self.root = Path(directory)
         self.proxy_data_dir = Path(proxy_data_dir) if proxy_data_dir is not None else self.root.parent
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.root.chmod(0o700)
         self.provider = provider
+        self.browser = browser or browser_manager()
         self.lock = RLock()
         self.loaders = {}
         self.iterators = {}
@@ -282,6 +284,9 @@ class InstagramAccounts:
             "max_connection_attempts": 1,
             "request_timeout": 30,
             "fatal_status_codes": [401, 403, 429],
+            # All authenticated API calls stay on Instagram's web surface in
+            # the signed-in Chrome page; do not invoke Instaloader's mobile API.
+            "iphone_support": False,
         }
         # Browser-exported cookies are bound to the browser's User-Agent.
         # Allow the local operator to supply the exact Chrome UA used to obtain
@@ -380,7 +385,17 @@ class InstagramAccounts:
         account_id = state["profile"]["id"]
         if account_id not in self.loaders:
             loader = self._new_loader()
-            self._call(lambda: loader.load_session(state["profile"]["username"], state["session"]))
+            if state.get("auth_mode") == "chrome":
+                validate_attached_chrome_route(resolve_route(self.proxy_data_dir))
+                # This is an identity marker only, not a browser cookie. The
+                # authenticated cookies remain inside Chrome and are never exported.
+                loader.context._session.cookies.set("ds_user_id", account_id)
+                loader.context.username = state["profile"]["username"]
+                loader._reel_auth_mode = "chrome"
+            else:
+                # Legacy locally imported sessions remain readable for migration.
+                self._call(lambda: loader.load_session(state["profile"]["username"], state["session"]))
+                loader._reel_auth_mode = "cookie"
             self.loaders[account_id] = loader
         return self.loaders[account_id]
 
@@ -426,6 +441,7 @@ class InstagramAccounts:
                 raise
             state = {"catalogs": {}, "history": []}
         self._record_profile(state, profile)
+        state["auth_mode"] = getattr(loader, "_reel_auth_mode", "cookie")
         state["session"] = self._call(loader.save_session)
         self._write(state)
         self._invalidate(account_id)
@@ -436,7 +452,9 @@ class InstagramAccounts:
         """Read the selected route without changing it or opening a connection."""
         with self.lock:
             self._cooldown()
-            return resolve_route(self.proxy_data_dir)
+            route = resolve_route(self.proxy_data_dir)
+            validate_attached_chrome_route(route)
+            return route
 
     def pause_browser_login(self):
         with self.lock:
@@ -473,6 +491,22 @@ class InstagramAccounts:
             loader.context.username = profile["username"]
             return self._store_profile(loader, profile)
 
+    def connect_chrome(self, profile_dir=None):
+        """Connect the signed-in account in the user's existing Chrome profile."""
+        with self.lock, self._network_route() as route:
+            validate_attached_chrome_route(route)
+            self.browser.open_instagram(profile_dir)
+            viewer_id = self.browser.viewer_id()
+            loader = self._new_loader()
+            # Instaloader needs the viewer ID to run its web GraphQL identity
+            # check. This ID comes from Instagram's page bootstrap, not a cookie.
+            loader.context._session.cookies.set("ds_user_id", viewer_id)
+            loader._reel_auth_mode = "chrome"
+            profile = self._verified_profile(loader)
+            if profile["id"] != viewer_id:
+                raise ReelError("session_unverified", "The Chrome Instagram identity did not match the verified profile.")
+            return self._store_profile(loader, profile)
+
     def _public_account(self, state):
         return {**public_fields(state["profile"]), "status": state["status"],
                 "checked_at": state["checked_at"]}
@@ -498,6 +532,7 @@ class InstagramAccounts:
                     self._invalidate(account_id)
                 raise
             self._record_profile(state, profile)
+            state["auth_mode"] = getattr(loader, "_reel_auth_mode", state.get("auth_mode", "cookie"))
             state["session"] = self._call(loader.save_session)
             self._write(state)
             return self._public_account(state)
@@ -606,6 +641,7 @@ class InstagramAccounts:
                     cursor = None
             state["catalogs"][collection] = {"items": list(items.values()), "complete": complete,
                                              "fetched_at": utc_now(), "cursor": cursor}
+            state["auth_mode"] = getattr(loader, "_reel_auth_mode", state.get("auth_mode", "cookie"))
             state["session"] = loader.save_session()
             self._write(state)
         try:
@@ -642,6 +678,70 @@ class InstagramAccounts:
             raise ReelError("content_mismatch", "Instagram returned different content.")
         return post
 
+    def _web_comments(self, post):
+        """Use the web GraphQL comments connection; never fall back to i.instagram.com."""
+        from datetime import datetime
+        from instaloader.nodeiterator import NodeIterator
+        from instaloader.structures import PostComment, PostCommentAnswer
+
+        context = post._context
+        provider = self._provider()
+        if not context.is_logged_in:
+            raise ReelError("session_unverified", "The Chrome Instagram session is not authenticated.")
+        if post.comments == 0:
+            return []
+
+        def answer(node):
+            return PostCommentAnswer(
+                id=int(node["id"]),
+                created_at_utc=datetime.utcfromtimestamp(node["created_at"]),
+                text=node["text"],
+                owner=provider.Profile(context, node["owner"]),
+                likes_count=node.get("edge_liked_by", {}).get("count", 0),
+            )
+
+        def answers(node):
+            if "edge_threaded_comments" not in node:
+                return
+            edge = node["edge_threaded_comments"]
+            if edge.get("count", 0) == 0:
+                return
+            children = edge.get("edges", [])
+            if edge["count"] == len(children):
+                yield from (answer(item["node"]) for item in children)
+                return
+            yield from NodeIterator(
+                context,
+                "51fdd02b67508306ad4484ff574a0b62",
+                lambda data: data["data"]["comment"]["edge_threaded_comments"],
+                answer,
+                {"comment_id": node["id"]},
+                f"https://www.instagram.com/p/{post.shortcode}/",
+            )
+
+        def comment(node):
+            return PostComment(context=context, node=node, answers=answers(node), post=post)
+
+        try:
+            edges = post._field("edge_media_to_parent_comment", "edges")
+        except KeyError:
+            edges = post._field("edge_media_to_comment", "edges")
+        answer_count = sum(
+            item["node"].get("edge_threaded_comments", {}).get("count", 0)
+            for item in edges
+        )
+        if post.comments == len(edges) + answer_count:
+            return [comment(item["node"]) for item in edges]
+
+        return NodeIterator(
+            context,
+            "97b41c52301f77ce508f55e66d17620e",
+            lambda data: data["data"]["shortcode_media"]["edge_media_to_parent_comment"],
+            comment,
+            {"shortcode": post.shortcode},
+            f"https://www.instagram.com/p/{post.shortcode}/",
+        )
+
     def comments(self, account_id, collection, shortcode, refresh=False):
         with self.lock, self._network_route():
             state = self._read(account_id)
@@ -651,7 +751,7 @@ class InstagramAccounts:
                 raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
             if refresh or key not in self.iterators:
                 post = self._post(state, item)
-                self.iterators[key] = self._account_call(state, lambda: iter(post.get_comments()))
+                self.iterators[key] = self._account_call(state, lambda: iter(self._web_comments(post)))
             self._cooldown()
             results = []
             complete = False
