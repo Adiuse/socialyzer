@@ -110,8 +110,9 @@ def test_browser_bridge_maps_connection_and_profile_errors(monkeypatch, tmp_path
     assert err.value.code == "chrome_profile_mismatch"
 
 
-def test_browser_bridge_requires_numeric_viewer_identity(monkeypatch):
+def test_browser_bridge_requires_numeric_viewer_identity(monkeypatch, tmp_path):
     manager = BrowserSessionManager()
+    monkeypatch.setattr(manager, "_expected_profile", lambda: tmp_path)
     monkeypatch.setattr(manager, "call", lambda *args, **kwargs: {"viewer_id": None, "login_required": True})
     with pytest.raises(ReelError) as err:
         manager.viewer_id()
