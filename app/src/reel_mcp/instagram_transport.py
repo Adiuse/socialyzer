@@ -10,7 +10,7 @@ import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import requests
 from requests.structures import CaseInsensitiveDict
@@ -106,7 +106,7 @@ class InstagramSession(requests.Session):
             key: value for key, value in request.headers.items()
             if key.lower() not in ("cookie", "user-agent", "host", "origin", "referer", "accept-language")
         }
-        referer = request.headers.get("Referer", "")
+        referer = unquote(request.headers.get("Referer", ""))
         result = browser_manager().fetch(
             url=request.url,
             method=request.method,
