@@ -275,8 +275,8 @@ If Chrome is installed outside the standard location, set REEL_INSTAGRAM_CHROME_
 to its executable path before starting the WebUI.
 
 The first time, sign in manually to the same Google Account that stores your Meta passkey
-inside this dedicated Chrome profile so Google Password Manager can make the passkey
-available there. Then complete Instagram login and any security checks in that Chrome
+inside this dedicated Chrome profile and enable Passwords and passkeys sync if Chrome
+asks, so Google Password Manager can make the passkey available there. Then complete Instagram login and any security checks in that Chrome
 window, and click Finish connection in Socialyzer. The dedicated Chrome profile persists
 between runs, retaining its Google sign-in and browser state. Only cookies for the Instagram
 origin in that profile are imported and verified by Instaloader before storage; Socialyzer
