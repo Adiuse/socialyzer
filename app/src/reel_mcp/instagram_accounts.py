@@ -126,8 +126,8 @@ def parse_instagram_cookies(raw):
                 continue
             add(fields[5], fields[6], 1 if fields[2] == "/" else 0)
     else:
-        header = re.sub(r"(?im)^\\s*cookie\\s*:\\s*", "", text)
-        for pair in re.split(r"[;\\r\\n]+", header):
+        header = re.sub(r"(?im)^\s*cookie\s*:\s*", "", text)
+        for pair in re.split(r"[;\r\n]+", header):
             name, separator, value = pair.strip().partition("=")
             if separator:
                 add(name.strip(), value.strip())
