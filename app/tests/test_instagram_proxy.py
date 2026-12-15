@@ -59,7 +59,7 @@ def test_system_route_uses_loopback_socks5_and_checks_handshake(tmp_path, monkey
         assert ready.wait(2)
         worker.join(timeout=2)
 
-    assert observed == [b"\\x05\\x01\\x00"]
+    assert observed == [b"\\x05\\x01\\x00", b"\\x05\\x01\\x00"]
 
 
 @pytest.mark.parametrize("mode,port", [
