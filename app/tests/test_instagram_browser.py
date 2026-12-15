@@ -10,7 +10,9 @@ import pytest
 
 from reel_mcp.errors import ReelError
 from reel_mcp import instagram_browser
-from reel_mcp.instagram_browser import InstagramBrowserLogin, browser_options, session_cookies, LOGIN_URL
+from reel_mcp.instagram_browser import (
+    InstagramBrowserLogin, browser_options, session_cookies, LOGIN_URL,
+)
 
 
 def cookie(name, value, domain=".instagram.com", **extra):
@@ -23,48 +25,85 @@ def entries():
             cookie("ds_user_id", "42")]
 
 
+class FakeLocator:
+    def __init__(self, value):
+        self.value = value
+
+    async def inner_text(self, **kwargs):
+        return self.value
+
+
 class FakePage:
-    closed = False
+    def __init__(self, profile_path=None):
+        self.closed = False
+        self.listeners = {}
+        self.profile_path = profile_path
+
     async def goto(self, url, **kwargs):
+        if url == "chrome://version":
+            assert self.profile_path is not None
+            return
         assert url == LOGIN_URL
+
+    def locator(self, selector):
+        assert selector == "#profile_path"
+        return FakeLocator(self.profile_path)
+
+    def on(self, event, callback):
+        self.listeners[event] = callback
+
     def is_closed(self):
         return self.closed
 
+    async def close(self):
+        self.closed = True
+
 
 class FakeContext:
-    def __init__(self):
-        self.pages = []
+    def __init__(self, profile_path=None):
+        self.pages = [FakePage()]  # An existing user tab that Socialyzer must preserve.
         self.closed = False
         self.entries = entries()
         self.listeners = {}
+        self.profile_path = profile_path
+
     def on(self, event, callback):
         self.listeners[event] = callback
+
     async def new_page(self):
-        page = FakePage()
+        page = FakePage(self.profile_path)
         self.pages.append(page)
         return page
+
     async def cookies(self, urls):
         assert urls == ["https://www.instagram.com/"]
         return self.entries
+
     async def close(self):
         self.closed = True
 
 
 class FakeBrowser:
-    def __init__(self):
+    def __init__(self, context=None):
         self.closed = False
-        self.context = FakeContext()
+        self.context = context or FakeContext()
+        self.contexts = [self.context]
+
     def is_connected(self):
         return not self.closed
+
     async def new_context(self, **kwargs):
         assert kwargs == {"ignore_https_errors": False, "accept_downloads": False}
         return self.context
+
     async def close(self):
         self.closed = True
 
 
 class FakeManager:
-    stopped = False
+    def __init__(self):
+        self.stopped = False
+
     async def stop(self):
         self.stopped = True
 
@@ -84,23 +123,26 @@ class Accounts:
         self.route = "socks5h://8.8.8.8:1080"
         self.imports = []
         self.paused = False
+
     def browser_login_route(self):
         if self.paused:
             raise ReelError("rate_limited", "Paused")
         if not self.route:
             raise ReelError("proxy_required", "Select a proxy")
         return self.route
+
     def import_browser_session(self, cookies, route):
         assert route == self.route
         if not cookies.get("sessionid"):
             raise ReelError("browser_not_logged_in", "Sign in first")
         self.imports.append((cookies, route))
         return {"id": "42", "username": "owner"}
+
     def pause_browser_login(self):
         self.paused = True
 
 
-def test_browser_login_finish_and_reuse_pending_window():
+def test_browser_login_finish_and_reuse_pending_tab_without_closing_chrome():
     async def exercise():
         accounts, opened = Accounts(), []
         flow = InstagramBrowserLogin(accounts, launcher=fake_launcher(opened))
@@ -110,12 +152,15 @@ def test_browser_login_finish_and_reuse_pending_window():
         assert await flow.status() == result
         assert accounts.imports == []
         route, manager, browser = opened[0]
+        existing_tab = browser.context.pages[0]
+        login_tab = browser.context.pages[-1]
         browser.context.entries += [cookie("secret", "not-for-instagram", domain=".example.com")]
         account = await flow.finish(result["token"])
         assert account == {"id": "42", "username": "owner"}
         assert accounts.imports == [({"sessionid": "secret-cookie", "csrftoken": "fake-csrf",
                                       "ds_user_id": "42"}, route)]
-        assert browser.context.closed and browser.closed and manager.stopped
+        assert login_tab.closed and not existing_tab.closed
+        assert not browser.context.closed and not browser.closed and manager.stopped
         assert (await flow.status())["status"] == "idle"
         with pytest.raises(ReelError) as err:
             await flow.finish(result["token"])
@@ -133,39 +178,52 @@ def test_browser_missing_login_cancel_and_proxy_change():
         assert err.value.code == "proxy_required" and opened == []
         accounts.route = "socks5h://8.8.8.8:1080"
         start = await flow.start()
+        login_tab = opened[0][2].context.pages[-1]
         opened[0][2].context.entries = []
         with pytest.raises(ReelError) as err:
             await flow.finish(start["token"])
         assert err.value.code == "browser_not_logged_in"
-        assert not opened[0][2].closed
+        assert not login_tab.closed
         with pytest.raises(ReelError):
             await flow.finish("wrong-token")
-        assert not opened[0][2].closed
+        assert not login_tab.closed
         accounts.route = "socks5h://1.1.1.1:1081"
         with pytest.raises(ReelError) as err:
             await flow.finish(start["token"])
-        assert err.value.code == "proxy_changed" and opened[0][2].closed
+        assert err.value.code == "proxy_changed" and login_tab.closed
+        assert not opened[0][2].closed and not opened[0][2].context.closed
         start = await flow.start()
+        second_tab = opened[1][2].context.pages[-1]
         await flow.cancel(start["token"])
-        assert opened[1][2].closed and not accounts.imports
+        assert second_tab.closed and not opened[1][2].closed
+        assert not accounts.imports
     asyncio.run(exercise())
 
 
-def test_browser_expiration_close_and_rate_limit():
+def test_browser_expiration_close_and_rate_limit_only_close_login_tab():
     async def exercise():
         accounts, opened = Accounts(), []
         flow = InstagramBrowserLogin(accounts, launcher=fake_launcher(opened), timeout=.02)
         await flow.start()
+        first_browser = opened[0][2]
+        first_tab = first_browser.context.pages[-1]
+        existing_tab = first_browser.context.pages[0]
         await asyncio.sleep(.06)
-        assert opened[0][2].closed
+        assert first_tab.closed and not existing_tab.closed
+        assert not first_browser.closed and not first_browser.context.closed
+
         await flow.start()
-        context = opened[1][2].context
-        context.listeners["response"](SimpleNamespace(status=429, url="https://www.instagram.com/api/test"))
+        browser = opened[1][2]
+        login_tab = browser.context.pages[-1]
+        login_tab.listeners["response"](
+            SimpleNamespace(status=429, url="https://www.instagram.com/api/test")
+        )
         for _ in range(50):
-            if opened[1][2].closed:
+            if login_tab.closed:
                 break
             await asyncio.sleep(.01)
-        assert accounts.paused and opened[1][2].closed
+        assert accounts.paused and login_tab.closed
+        assert not browser.closed and not browser.context.closed
         assert (await flow.status())["code"] == "rate_limited"
         await flow.close()
     asyncio.run(exercise())
@@ -187,6 +245,7 @@ def test_real_chromium_uses_selected_socks5_and_remote_dns():
     """Real Chromium network test against a loopback SOCKS server, no Internet."""
     playwright = pytest.importorskip("playwright.async_api")
     seen = []
+
     class RejectingSOCKS(socketserver.StreamRequestHandler):
         def handle(self):
             greeting = self.rfile.read(2)
@@ -206,8 +265,6 @@ def test_real_chromium_uses_selected_socks5_and_remote_dns():
 
     async def exercise(port):
         async with playwright.async_playwright() as pw:
-            # Sandbox is disabled ONLY in the CI smoke test; the real
-            # interactive login always enables the Chromium sandbox.
             browser = await pw.chromium.launch(**browser_options(
                 f"socks5h://127.0.0.1:{port}", headless=True, sandbox=False))
             try:
@@ -217,7 +274,6 @@ def test_real_chromium_uses_selected_socks5_and_remote_dns():
                     await page.goto("https://www.instagram.com/accounts/login/", timeout=8000)
                 assert ("www.instagram.com", 443) in seen, str(err.value)
                 assert "ERR_SOCKS_CONNECTION_FAILED" in str(err.value)
-                # A private temporary context starts without user cookies.
                 assert await context.cookies() == []
             finally:
                 await browser.close()
@@ -233,45 +289,30 @@ def test_real_chromium_uses_selected_socks5_and_remote_dns():
             thread.join(timeout=3)
 
 
-def test_chrome_launch_options_prefers_installed_google_chrome(monkeypatch):
-    monkeypatch.delenv("REEL_INSTAGRAM_CHROME_EXECUTABLE", raising=False)
-    monkeypatch.setattr(
-        instagram_browser.shutil, "which",
-        lambda name: "/usr/bin/google-chrome-stable" if name == "google-chrome-stable" else None,
-    )
-    assert instagram_browser.chrome_launch_options() == {"channel": "chrome"}
-
-
-def test_chrome_launch_options_accepts_explicit_executable(monkeypatch, tmp_path):
-    executable = tmp_path / "google-chrome"
-    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    executable.chmod(0o755)
-    monkeypatch.setenv("REEL_INSTAGRAM_CHROME_EXECUTABLE", str(executable))
-    assert instagram_browser.chrome_launch_options() == {"executable_path": str(executable.resolve())}
-
-
-def test_chrome_launch_options_fails_closed_when_chrome_is_missing(monkeypatch):
-    monkeypatch.delenv("REEL_INSTAGRAM_CHROME_EXECUTABLE", raising=False)
-    monkeypatch.setattr(instagram_browser.shutil, "which", lambda _name: None)
-    # CI images may have Chrome installed outside PATH; simulate a machine
-    # without any of the standard executable locations as well.
-    monkeypatch.setattr(instagram_browser.Path, "is_file", lambda _self: False)
+def test_attached_chrome_profile_path_must_exist_and_match_configured_path(tmp_path, monkeypatch):
+    profile = tmp_path / "Default"
+    profile.mkdir()
+    monkeypatch.setenv(instagram_browser.CHROME_PROFILE_ENV, str(profile))
+    assert instagram_browser.chrome_profile_path() == profile.resolve()
     with pytest.raises(ReelError) as err:
-        instagram_browser.chrome_launch_options()
-    assert err.value.code == "chrome_missing"
+        instagram_browser.chrome_profile_path(tmp_path / "missing")
+    assert err.value.code == "chrome_profile_unavailable"
 
 
-def test_prepare_chrome_profile_is_private_and_never_uses_default_profile(tmp_path, monkeypatch):
-    profile = instagram_browser.prepare_chrome_profile(tmp_path / "socialyzer-profile")
-    assert profile.is_dir()
-    assert profile.stat().st_mode & 0o777 == 0o700
-
-    home = tmp_path / "home"
-    (home / ".config" / "google-chrome").mkdir(parents=True)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+def test_chrome_cdp_endpoint_must_be_loopback(monkeypatch):
+    monkeypatch.setenv(instagram_browser.CHROME_CDP_URL_ENV, "http://127.0.0.1:9222")
+    assert instagram_browser.chrome_cdp_url() == "http://127.0.0.1:9222"
+    monkeypatch.setenv(instagram_browser.CHROME_CDP_URL_ENV, "http://192.0.2.10:9222")
     with pytest.raises(ReelError) as err:
-        instagram_browser.prepare_chrome_profile(home / ".config" / "google-chrome" / "Default")
-    assert err.value.code == "unsafe_chrome_profile"
+        instagram_browser.chrome_cdp_url()
+    assert err.value.code == "chrome_cdp_unsafe"
+
+
+def test_attached_chrome_requires_system_v2ray_route():
+    instagram_browser.validate_attached_chrome_route("socks5h://127.0.0.1:10808")
+    with pytest.raises(ReelError) as err:
+        instagram_browser.validate_attached_chrome_route("socks5h://8.8.8.8:1080")
+    assert err.value.code == "chrome_route_unsupported"
 
 
 def test_browser_options_keep_google_sync_inside_selected_proxy():
@@ -288,49 +329,69 @@ def test_browser_options_keep_google_sync_inside_selected_proxy():
     assert any(arg.startswith("--host-resolver-rules=") for arg in options["args"])
 
 
-def test_launch_browser_uses_persistent_branded_chrome_profile(monkeypatch, tmp_path):
+def test_launch_browser_attaches_to_existing_chrome_and_verifies_profile(monkeypatch, tmp_path):
     playwright_api = pytest.importorskip("playwright.async_api")
+    profile = tmp_path / "Default"
+    profile.mkdir()
+    context = FakeContext(profile_path=str(profile))
+    browser = FakeBrowser(context)
+    manager = FakeManager()
     calls = {}
-    context = FakeContext()
-    browser = FakeBrowser()
-    context.browser = browser
 
     class FakeChromium:
-        async def launch_persistent_context(self, user_data_dir, **kwargs):
-            calls["user_data_dir"] = user_data_dir
-            calls["kwargs"] = kwargs
-            return context
+        async def connect_over_cdp(self, endpoint, timeout):
+            calls["endpoint"] = endpoint
+            calls["timeout"] = timeout
+            return browser
 
-    class LaunchManager(FakeManager):
-        chromium = FakeChromium()
-
-    manager = LaunchManager()
+    manager.chromium = FakeChromium()
 
     class PlaywrightFactory:
         async def start(self):
             return manager
 
     monkeypatch.setattr(playwright_api, "async_playwright", lambda: PlaywrightFactory())
-    monkeypatch.setattr(instagram_browser, "chrome_launch_options", lambda: {"channel": "chrome"})
-
-    profile = tmp_path / "socialyzer-chrome-profile"
+    monkeypatch.setenv(instagram_browser.CHROME_CDP_URL_ENV, "http://127.0.0.1:9222")
     result_manager, result_browser, result_context = asyncio.run(
-        instagram_browser.launch_browser("socks5h://8.8.8.8:1080", profile)
+        instagram_browser.launch_browser("socks5h://127.0.0.1:10808", profile)
     )
+    assert result_manager is manager and result_browser is browser and result_context is context
+    assert calls == {"endpoint": "http://127.0.0.1:9222", "timeout": 10000}
+    assert context.pages[-1].closed  # Temporary chrome://version verification tab.
+    assert not context.closed and not browser.closed and not manager.stopped
 
-    assert result_manager is manager
-    assert result_browser is browser
-    assert result_context is context
-    assert calls["user_data_dir"] == str(profile.resolve())
-    assert calls["kwargs"]["channel"] == "chrome"
-    assert calls["kwargs"]["viewport"] is None
-    assert calls["kwargs"]["accept_downloads"] is False
-    assert calls["kwargs"]["ignore_https_errors"] is False
-    assert calls["kwargs"]["ignore_default_args"] == [
-        "--disable-background-networking",
-        "--disable-sync",
-        "--password-store=basic",
-        "--enable-automation",
-    ]
-    assert calls["kwargs"]["proxy"]["server"] == "socks5://8.8.8.8:1080"
-    assert profile.stat().st_mode & 0o777 == 0o700
+
+def test_launch_browser_rejects_wrong_chrome_profile_without_closing_browser(monkeypatch, tmp_path):
+    playwright_api = pytest.importorskip("playwright.async_api")
+    expected = tmp_path / "Default"
+    actual = tmp_path / "Profile 1"
+    expected.mkdir()
+    actual.mkdir()
+    context = FakeContext(profile_path=str(actual))
+    browser = FakeBrowser(context)
+    manager = FakeManager()
+
+    class FakeChromium:
+        async def connect_over_cdp(self, endpoint, timeout):
+            return browser
+
+    manager.chromium = FakeChromium()
+
+    class PlaywrightFactory:
+        async def start(self):
+            return manager
+
+    monkeypatch.setattr(playwright_api, "async_playwright", lambda: PlaywrightFactory())
+    with pytest.raises(ReelError) as err:
+        asyncio.run(instagram_browser.launch_browser("socks5h://127.0.0.1:10808", expected))
+    assert err.value.code == "chrome_profile_mismatch"
+    assert context.pages[-1].closed
+    assert not context.closed and not browser.closed and manager.stopped
+
+
+def test_launch_browser_rejects_public_proxy_before_connecting(tmp_path):
+    profile = tmp_path / "Default"
+    profile.mkdir()
+    with pytest.raises(ReelError) as err:
+        asyncio.run(instagram_browser.launch_browser("socks5h://8.8.8.8:1080", profile))
+    assert err.value.code == "chrome_route_unsupported"
