@@ -260,7 +260,7 @@ async def instagram_request(request):
     try:
         if request.method=='POST':
             raw=bytearray()
-            body_limit=65536 if operation=='cookie-import' else 16384
+            body_limit=16384
             async for chunk in request.stream():
                 raw.extend(chunk)
                 if len(raw)>body_limit: return respond({'error':'Request too large'},413)
@@ -282,22 +282,10 @@ async def instagram_request(request):
             result=await asyncio.to_thread(save_route_settings, SETTINGS.data_dir, data['mode'], data['system_port'])
         elif operation=='accounts' and request.method=='GET' and account_id is None:
             result=await asyncio.to_thread(INSTAGRAM.accounts)
-        elif operation=='cookie-import' and request.method=='POST' and account_id is None:
-            if set(data)!={'cookies'} or not isinstance(data.get('cookies'),str):
-                raise ValueError('Invalid cookie import payload')
-            cookie_text=data.pop('cookies')
-            try:
-                result=await asyncio.to_thread(INSTAGRAM.import_cookie_text,cookie_text)
-            finally:
-                cookie_text=None
         elif operation=='browser-status' and request.method=='GET' and account_id is None:
             result=await INSTAGRAM_BROWSER.status()
         elif operation=='browser-start' and request.method=='POST' and account_id is None and not data:
             result=await INSTAGRAM_BROWSER.start()
-        elif operation=='browser-finish' and request.method=='POST' and account_id is None and set(data)=={'token'}:
-            result=await INSTAGRAM_BROWSER.finish(data['token'])
-        elif operation=='browser-cancel' and request.method=='POST' and account_id is None and set(data)=={'token'}:
-            result=await INSTAGRAM_BROWSER.cancel(data['token'])
         elif account_id is None:
             return respond({'error':'Not found'},404)
         elif operation=='check' and request.method=='POST':
