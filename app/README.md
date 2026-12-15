@@ -259,61 +259,69 @@ reel-breakdown/    mcp-use MCP App (TypeScript): analyse-reel tool + React view;
 
 ## Connected Instagram accounts (local WebUI)
 
-Install the account provider into the existing virtual environment:
+Install the Instagram provider into the existing virtual environment:
 
     cd /mnt/oscartv-bitmagnet-disk/instagram-mcp
     .venv/bin/python -m pip install -e './app[instagram]'
     bash webui/start.sh
 
-Open http://127.0.0.1:8767/instagram or use the Instagram Accounts link in the analyzer.
-Choose **Import cookies** and paste one of these formats copied from your own signed-in
-Instagram session in Chrome:
+The WebUI installs the pinned Puppeteer bridge on first start (Node.js 22.12+ and npm are required).
+Open http://127.0.0.1:8767/instagram, keep the intended Google Chrome profile open, and choose
+**Connect Chrome**.
 
-- The `Cookie` request header from Chrome DevTools → Network → a request to `instagram.com` → Headers.
-- A Chrome cookie-export JSON array/object.
-- A Netscape `cookies.txt` export.
+### Authentication model
 
-Only cookies scoped to `instagram.com` are accepted from structured exports. The importer
-requires `sessionid` and `csrftoken`; `ds_user_id` is checked when present. It verifies
-the resulting identity with Instaloader before saving anything. The pasted value is sent
-only to the local Socialyzer WebUI, is never returned in API responses or written to logs,
-and is cleared from the input after the attempt. Treat it as a password: never share it
-in chat or commit it to Git.
+Socialyzer uses the same browser-attachment pattern as Hubsup:
 
-Verified sessions are saved locally as private JSON under `data/instagram_accounts`
-(directory permissions 0700, session files 0600), not in Git. Disconnect removes the
-local Instagram session and catalog, not old reports. Check / refresh profile validates
-the session and records one profile snapshot per UTC day. Security checkpoints must be
-completed in Instagram; there is no automated bypass.
+- A local Node bridge connects to the already-running Chrome using
+  `puppeteer.connect({ channel: "chrome" })`. It does not start a separate Chrome instance,
+  use port 9222, or launch a temporary profile.
+- The selected Chrome profile is verified against
+  `REEL_INSTAGRAM_CHROME_PROFILE` (default: `~/.config/google-chrome/Default`).
+- Instagram API requests execute with `fetch()` inside a page on
+  `https://www.instagram.com`. Chrome supplies its own authenticated cookies, User-Agent,
+  browser headers, and network stack. Cookies are never read back into Python, exported,
+  copied to account files, or written to logs.
+- The local account record stores the verified Instagram identity and catalog only. The
+  `ds_user_id` value used by Instaloader is an identity marker obtained from Instagram's
+  page bootstrap, not an exported cookie.
+- Instaloader's mobile API is disabled. Profile, posts, Reels, Saved items and comments use
+  the web GraphQL surface. Media CDN downloads remain cookie-free and use the selected
+  SOCKS5 route.
 
-Account API operations (session verification, profile/catalog/comments, thumbnails and
-video downloads) use the route selected in the Instagram connection settings:
-- **Public SOCKS5:** uses the currently selected and verified endpoint from Next Proxy in the analyzer.
-- **System V2Ray:** connects explicitly to the local V2Ray SOCKS5/Mixed listener, default
-  `127.0.0.1:10808`. Change the port in the Instagram connection settings if your V2Ray inbound
-  uses another port. The listener is checked with a SOCKS5 handshake.
+Chrome must already be signed in to the intended Instagram account. Socialyzer opens or reuses
+an Instagram tab in that same profile; it does not change the user's other tabs or close Chrome.
+If the profile check fails, set `REEL_INSTAGRAM_CHROME_PROFILE` to the exact profile directory
+and restart Socialyzer.
 
-HTTPS certificate verification stays enabled. Public proxies remain untrusted: they see
-connection destinations and can disrupt traffic. Use a trusted network/proxy where possible.
-Instaloader is pinned to 4.16.1 because the integration adapts its module-local session factory;
-verify that contract before upgrading. A recognized rate limit pauses subsequent Instagram
-account network requests across all accounts for 15 minutes (including after restart); no
-automatic retries or access bypass.
+### Network route
 
-Overview reports statistics for loaded own content only. Posts, Reels and Saved are paginated;
+Authenticated API requests run through Chrome's own configured network route. Select
+**System V2Ray** in the Instagram connection settings and configure Chrome to use the same
+local V2Ray SOCKS5/Mixed listener (default `127.0.0.1:10808`). Public SOCKS5 selections in
+Next Proxy are not applied to an attached Chrome session. Cookie-free CDN media downloads
+continue to use the selected SOCKS5 route. HTTPS certificate verification stays enabled.
+
+### Account data and tests
+
+Account metadata, profile snapshots, fetched catalogs and pagination cursors are stored locally
+under `data/instagram_accounts` with private directory/file permissions. No Chrome cookies or
+session IDs are persisted. Disconnect removes the local account metadata and catalog; it does
+not sign the user out of Chrome or delete browser cookies.
+
+Overview statistics cover loaded own content only. Posts, Reels and Saved are paginated;
 refresh starts a new scan, load more continues it, and search/sort operates on fetched content.
 An interrupted scan resumes from a saved Instaloader cursor when supported and still valid;
-otherwise Refresh explicitly starts a new scan without silently discarding the previously
-fetched catalog. Missing metrics remain unknown. Posts and reels can overlap and are reported
-separately. Private Insights (reach, watch time, etc.) are not inferred. Profile growth is
-recorded from the first connection onward.
+otherwise Refresh explicitly starts a new scan. Missing metrics remain unknown. Private
+Insights (reach, watch time, etc.) are not inferred. Profile growth is recorded from the first
+connection onward.
 
-Cards show thumbnails, caption, creator, available metrics and comments on demand.
-Analyze transfers the selected account/content reference to the existing analyzer; click Start
-with the desired options. The server validates the reference against the account catalog,
-retrieves the video using that account, and passes it with metadata to the shared analysis engine.
-No whole video is downloaded while browsing. Original video retention follows the existing option.
-Images/carousels can be browsed but are not passed to the video analyzer. Reports are linked to
-account and shortcode.
+Cards show thumbnails, captions, creators, available metrics and comments on demand. Analyze
+transfers the selected account/content reference to the existing analyzer; the server validates
+the reference against the account catalog, retrieves the video using the connected account,
+and passes it with metadata to the shared analysis engine. No whole video is downloaded while
+browsing. Images/carousels can be browsed but are not passed to the video analyzer.
 
-Local tests: from app, run `python -m pytest tests/test_instagram_accounts.py`.
+Local tests: from `app`, run:
+
+    ../.venv/bin/python -m pytest -q tests/test_instagram_accounts.py tests/test_instagram_proxy.py
