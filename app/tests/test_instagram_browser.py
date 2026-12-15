@@ -253,6 +253,9 @@ def test_chrome_launch_options_accepts_explicit_executable(monkeypatch, tmp_path
 def test_chrome_launch_options_fails_closed_when_chrome_is_missing(monkeypatch):
     monkeypatch.delenv("REEL_INSTAGRAM_CHROME_EXECUTABLE", raising=False)
     monkeypatch.setattr(instagram_browser.shutil, "which", lambda _name: None)
+    # CI images may have Chrome installed outside PATH; simulate a machine
+    # without any of the standard executable locations as well.
+    monkeypatch.setattr(instagram_browser.Path, "is_file", lambda _self: False)
     with pytest.raises(ReelError) as err:
         instagram_browser.chrome_launch_options()
     assert err.value.code == "chrome_missing"
