@@ -23,7 +23,8 @@ def test_public_route_uses_existing_next_proxy_selection(tmp_path, monkeypatch):
     assert instagram_proxy.resolve_route(tmp_path) == "socks5h://8.8.8.8:1080"
 
 
-def test_system_route_requires_a_real_local_socks5_listener(tmp_path):
+def test_system_route_requires_a_real_local_socks5_listener(tmp_path, monkeypatch):
+    monkeypatch.setattr(instagram_proxy, "system_v2ray_available", lambda _port: False)
     settings = instagram_proxy.save_route_settings(tmp_path, "system", 10808)
     assert settings["mode"] == "system"
     assert settings["system_port"] == 10808
@@ -38,11 +39,12 @@ def test_system_route_uses_loopback_socks5_and_checks_handshake(tmp_path, monkey
     ready = threading.Event()
 
     def serve(listener):
-        conn, _ = listener.accept()
-        with conn:
-            greeting = conn.recv(3)
-            observed.append(greeting)
-            conn.sendall(b"\\x05\\x00")
+        for _ in range(2):
+            conn, _ = listener.accept()
+            with conn:
+                greeting = conn.recv(3)
+                observed.append(greeting)
+                conn.sendall(b"\\x05\\x00")
         ready.set()
 
     with socket.socket() as listener:
