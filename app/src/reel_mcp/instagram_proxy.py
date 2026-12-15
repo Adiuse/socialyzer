@@ -78,8 +78,8 @@ def system_v2ray_available(port: int, *, timeout: float = 0.6) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout) as client:
             client.settimeout(timeout)
-            client.sendall(b"\\x05\\x01\\x00")
-            return client.recv(2) == b"\\x05\\x00"
+            client.sendall(b"\x05\x01\x00")
+            return client.recv(2) == b"\x05\x00"
     except OSError:
         return False
 
