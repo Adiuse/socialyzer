@@ -91,6 +91,7 @@ async function ensureInstagramPage(focus = false, expectedProfile = null) {
       const pages = await currentBrowser.pages();
       page = pages.find((candidate) => candidate.url() === ORIGIN + "/") || await currentBrowser.newPage();
     }
+    await page.setCacheEnabled(false);
     let sameOrigin = false;
     try { sameOrigin = new URL(page.url()).origin === ORIGIN; } catch {}
     if (!sameOrigin) {
