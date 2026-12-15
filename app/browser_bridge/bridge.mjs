@@ -88,9 +88,7 @@ async function ensureInstagramPage(focus = false) {
     const currentBrowser = await ensureBrowser();
     if (!page || page.isClosed()) {
       const pages = await currentBrowser.pages();
-      page = pages.find((candidate) => {
-        try { return new URL(candidate.url()).origin === ORIGIN; } catch { return false; }
-      }) || await currentBrowser.newPage();
+      page = pages.find((candidate) => candidate.url() === ORIGIN + "/") || await currentBrowser.newPage();
     }
     let sameOrigin = false;
     try { sameOrigin = new URL(page.url()).origin === ORIGIN; } catch {}
@@ -111,26 +109,18 @@ async function openInstagram(request) {
 
 async function viewerId() {
   const activePage = await ensureInstagramPage(false);
-  return await activePage.evaluate(async (origin) => {
-    const response = await fetch(origin + "/", {
-      method: "GET",
-      credentials: "include",
-      cache: "no-store",
-      redirect: "manual",
-      headers: {"Accept": "text/html"},
-    });
-    const location = response.headers.get("location") || "";
-    if (response.status >= 300 && response.status < 400 &&
-        /\/accounts\/login/i.test(location)) {
-      return {viewer_id: null, login_required: true};
+  return await withPageLock(async () => {
+    let response = null;
+    if (activePage.url() !== ORIGIN + "/") {
+      response = await activePage.goto(ORIGIN + "/", {waitUntil: "domcontentloaded", timeout: 45000});
     }
-    const html = await response.text();
+    const currentUrl = activePage.url();
+    if (/\/accounts\/login/i.test(currentUrl)) return {viewer_id: null, login_required: true};
+    const html = await activePage.content();
     const match = html.match(/"IG_USER_EIMU"\s*:\s*"?([0-9]{1,24})/);
-    return {
-      viewer_id: match ? match[1] : null,
-      login_required: /\/accounts\/login/i.test(location) || /name="username"/i.test(html.slice(0, 250000)),
-    };
-  }, ORIGIN);
+    return {viewer_id: match ? match[1] : null, login_required: false,
+            status: response ? response.status() : 200};
+  });
 }
 
 function safeHeaders(input) {
@@ -142,6 +132,31 @@ function safeHeaders(input) {
     output[name] = value;
   }
   return output;
+}
+
+async function fetchDocumentNavigation(activePage, url) {
+  return await withPageLock(async () => {
+    let response = null;
+    try {
+      response = await activePage.goto(url, {waitUntil: "domcontentloaded", timeout: 45000});
+    } catch (error) {
+      fail(safeCode(error, "fetch"), "document_navigation");
+    }
+    const finalUrl = activePage.url();
+    const html = await activePage.content();
+    const login = /\/accounts\/login/i.test(finalUrl);
+    const headers = {};
+    if (login) headers.location = finalUrl;
+    const body = Buffer.from(html, "utf8");
+    if (body.byteLength > MAX_BODY_BYTES) fail("browser_response_too_large", "document_navigation");
+    return {
+      status: login ? 302 : (response ? response.status() : 200),
+      status_text: login ? "Found" : (response ? response.statusText() : "OK"),
+      url: finalUrl,
+      headers: Object.entries(headers),
+      body_base64: body.toString("base64"),
+    };
+  });
 }
 
 async function fetchFromBrowser(request) {
@@ -163,6 +178,9 @@ async function fetchFromBrowser(request) {
     catch { fail("browser_invalid_request", "request_validation"); }
   }
   const activePage = await ensureInstagramPage(false);
+  if (method === "GET" && parsed.pathname === "/" && !parsed.search) {
+    return await fetchDocumentNavigation(activePage, parsed.href);
+  }
   try {
     return await activePage.evaluate(async ({url, method, headers, bodyBase64, referer, maxBytes}) => {
       const outgoing = {...headers};
