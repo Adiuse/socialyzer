@@ -21,6 +21,7 @@ from reel_mcp.urls import parse_media_url
 from reel_mcp import analysis, media as mx, proxy_pool
 from reel_mcp.instagram_accounts import InstagramAccounts
 from reel_mcp.instagram_browser import InstagramBrowserLogin
+from reel_mcp.instagram_proxy import load_route_settings, route_status, save_route_settings
 
 ROOT = Path(os.environ['MCP_ROOT']).resolve()
 PORT = 8767
@@ -270,7 +271,13 @@ async def instagram_request(request):
         shortcode=args.get('shortcode')
         refresh=data.get('refresh',False)
         if type(refresh) is not bool: raise ValueError('Invalid refresh value')
-        if operation=='accounts' and request.method=='GET' and account_id is None:
+        if operation=='proxy-route' and request.method=='GET' and account_id is None:
+            result=await asyncio.to_thread(route_status, SETTINGS.data_dir)
+        elif operation=='proxy-route' and request.method=='POST' and account_id is None and set(data)=={'mode','system_port'}:
+            # Close any pending browser before changing its pinned route.
+            await INSTAGRAM_BROWSER.close()
+            result=await asyncio.to_thread(save_route_settings, SETTINGS.data_dir, data['mode'], data['system_port'])
+        elif operation=='accounts' and request.method=='GET' and account_id is None:
             result=await asyncio.to_thread(INSTAGRAM.accounts)
         elif operation=='browser-status' and request.method=='GET' and account_id is None:
             result=await INSTAGRAM_BROWSER.status()
