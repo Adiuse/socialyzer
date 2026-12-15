@@ -267,17 +267,30 @@ Install the account provider into the existing virtual environment:
     bash webui/start.sh
 
 Open http://127.0.0.1:8767/instagram or use the Instagram Accounts link in the analyzer.
-Choose Connect in browser. A separate, visible Chromium window with a temporary
-browser profile opens the official Instagram login page through the currently selected SOCKS5.
-Sign in there yourself, including any 2FA and security checks, then click Finish connection
-in Socialyzer. Only cookies for the Instagram origin in that isolated window are imported
-and verified by Instaloader before storage. Socialyzer never receives passwords or OTPs.
-The window closes on successful connection, cancel, expiry (15 minutes) or app shutdown.
-If the proxy changes during login, start a new browser connection. Existing accounts do not
-need to log in again. If Chromium cannot launch, ensure desktop display and required system
-libraries are available (Playwright install-deps chromium).
-Sessions are saved locally as private JSON, under data/instagram_accounts, not in Git.
-Disconnect removes the local session and catalog, not old reports.
+Choose Connect in browser. Socialyzer launches the installed Google Chrome Stable through
+Playwright with a dedicated persistent profile at data/instagram_chrome_profile. This profile
+is separate from your everyday Chrome profile and is created with owner-only directory
+permissions (0700). The default Chrome profile is never opened or read by Socialyzer.
+If Chrome is installed outside the standard location, set REEL_INSTAGRAM_CHROME_EXECUTABLE
+to its executable path before starting the WebUI.
+
+The first time, sign in manually to the same Google Account that stores your Meta passkey
+inside this dedicated Chrome profile and enable Passwords and passkeys sync if Chrome
+asks, so Google Password Manager can make the passkey available there. Then complete Instagram login and any security checks in that Chrome
+window, and click Finish connection in Socialyzer. The dedicated Chrome profile persists
+between runs, retaining its Google sign-in and browser state. Only cookies for the Instagram
+origin in that profile are imported and verified by Instaloader before storage; Socialyzer
+never receives passwords or OTPs. Treat data/instagram_chrome_profile as sensitive:
+do not commit, upload or share it. The window closes on successful connection, cancel,
+expiry (15 minutes) or app shutdown, while the profile itself remains on disk.
+
+If the proxy changes during login, start a new browser connection. Existing connected
+accounts do not need to log in again. If Google Chrome cannot launch, check the desktop
+display, Chrome installation, profile directory permissions and required system libraries.
+The Playwright Chromium installation above remains useful for the automated proxy smoke
+test; interactive account login uses Google Chrome, not bundled Chromium.
+Sessions are also saved locally as private JSON under data/instagram_accounts, not in Git.
+Disconnect removes the local Instagram session and catalog, not old reports.
 Check / refresh profile validates the session and records one profile snapshot per UTC day.
 Security checkpoints must be completed in Instagram; there is no automated bypass.
 

@@ -2,12 +2,14 @@
 import asyncio
 import socketserver
 import time
+from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 
 import pytest
 
 from reel_mcp.errors import ReelError
+from reel_mcp import instagram_browser
 from reel_mcp.instagram_browser import InstagramBrowserLogin, browser_options, session_cookies, LOGIN_URL
 
 
@@ -73,7 +75,7 @@ def fake_launcher(opened=None):
         manager, browser = FakeManager(), FakeBrowser()
         if opened is not None:
             opened.append((route, manager, browser))
-        return manager, browser
+        return manager, browser, browser.context
     return launch
 
 
@@ -229,3 +231,106 @@ def test_real_chromium_uses_selected_socks5_and_remote_dns():
         finally:
             server.shutdown()
             thread.join(timeout=3)
+
+
+def test_chrome_launch_options_prefers_installed_google_chrome(monkeypatch):
+    monkeypatch.delenv("REEL_INSTAGRAM_CHROME_EXECUTABLE", raising=False)
+    monkeypatch.setattr(
+        instagram_browser.shutil, "which",
+        lambda name: "/usr/bin/google-chrome-stable" if name == "google-chrome-stable" else None,
+    )
+    assert instagram_browser.chrome_launch_options() == {"channel": "chrome"}
+
+
+def test_chrome_launch_options_accepts_explicit_executable(monkeypatch, tmp_path):
+    executable = tmp_path / "google-chrome"
+    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    executable.chmod(0o755)
+    monkeypatch.setenv("REEL_INSTAGRAM_CHROME_EXECUTABLE", str(executable))
+    assert instagram_browser.chrome_launch_options() == {"executable_path": str(executable.resolve())}
+
+
+def test_chrome_launch_options_fails_closed_when_chrome_is_missing(monkeypatch):
+    monkeypatch.delenv("REEL_INSTAGRAM_CHROME_EXECUTABLE", raising=False)
+    monkeypatch.setattr(instagram_browser.shutil, "which", lambda _name: None)
+    # CI images may have Chrome installed outside PATH; simulate a machine
+    # without any of the standard executable locations as well.
+    monkeypatch.setattr(instagram_browser.Path, "is_file", lambda _self: False)
+    with pytest.raises(ReelError) as err:
+        instagram_browser.chrome_launch_options()
+    assert err.value.code == "chrome_missing"
+
+
+def test_prepare_chrome_profile_is_private_and_never_uses_default_profile(tmp_path, monkeypatch):
+    profile = instagram_browser.prepare_chrome_profile(tmp_path / "socialyzer-profile")
+    assert profile.is_dir()
+    assert profile.stat().st_mode & 0o777 == 0o700
+
+    home = tmp_path / "home"
+    (home / ".config" / "google-chrome").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    with pytest.raises(ReelError) as err:
+        instagram_browser.prepare_chrome_profile(home / ".config" / "google-chrome" / "Default")
+    assert err.value.code == "unsafe_chrome_profile"
+
+
+def test_browser_options_keep_google_sync_inside_selected_proxy():
+    options = browser_options("socks5h://8.8.8.8:1080")
+    assert options["proxy"] == {"server": "socks5://8.8.8.8:1080", "bypass": "<-loopback>"}
+    assert options["ignore_default_args"] == [
+        "--disable-background-networking",
+        "--disable-sync",
+        "--password-store=basic",
+        "--enable-automation",
+    ]
+    assert "--disable-background-networking" not in options["args"]
+    assert "--disable-quic" in options["args"]
+    assert any(arg.startswith("--host-resolver-rules=") for arg in options["args"])
+
+
+def test_launch_browser_uses_persistent_branded_chrome_profile(monkeypatch, tmp_path):
+    playwright_api = pytest.importorskip("playwright.async_api")
+    calls = {}
+    context = FakeContext()
+    browser = FakeBrowser()
+    context.browser = browser
+
+    class FakeChromium:
+        async def launch_persistent_context(self, user_data_dir, **kwargs):
+            calls["user_data_dir"] = user_data_dir
+            calls["kwargs"] = kwargs
+            return context
+
+    class LaunchManager(FakeManager):
+        chromium = FakeChromium()
+
+    manager = LaunchManager()
+
+    class PlaywrightFactory:
+        async def start(self):
+            return manager
+
+    monkeypatch.setattr(playwright_api, "async_playwright", lambda: PlaywrightFactory())
+    monkeypatch.setattr(instagram_browser, "chrome_launch_options", lambda: {"channel": "chrome"})
+
+    profile = tmp_path / "socialyzer-chrome-profile"
+    result_manager, result_browser, result_context = asyncio.run(
+        instagram_browser.launch_browser("socks5h://8.8.8.8:1080", profile)
+    )
+
+    assert result_manager is manager
+    assert result_browser is browser
+    assert result_context is context
+    assert calls["user_data_dir"] == str(profile.resolve())
+    assert calls["kwargs"]["channel"] == "chrome"
+    assert calls["kwargs"]["viewport"] is None
+    assert calls["kwargs"]["accept_downloads"] is False
+    assert calls["kwargs"]["ignore_https_errors"] is False
+    assert calls["kwargs"]["ignore_default_args"] == [
+        "--disable-background-networking",
+        "--disable-sync",
+        "--password-store=basic",
+        "--enable-automation",
+    ]
+    assert calls["kwargs"]["proxy"]["server"] == "socks5://8.8.8.8:1080"
+    assert profile.stat().st_mode & 0o777 == 0o700
