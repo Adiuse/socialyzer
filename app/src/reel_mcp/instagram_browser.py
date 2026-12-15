@@ -226,6 +226,10 @@ class BrowserSessionManager:
                 expected_profile=str(chrome_profile_path()),
             )
         except BrowserBridgeError as exc:
+            if exc.code == "browser_profile_mismatch":
+                raise ReelError("chrome_profile_mismatch", "The attached Chrome process is not using the selected Default profile.") from None
+            if exc.code == "browser_profile_unverified":
+                raise ReelError("chrome_profile_unverified", "Could not verify the profile attached to Chrome.") from None
             if exc.code in ("browser_session_lost", "browser_connection_unavailable", "browser_bridge_exited"):
                 raise ReelError("chrome_session_lost", "The existing Chrome connection was lost. Reconnect Chrome.") from None
             if exc.code == "browser_response_too_large":
