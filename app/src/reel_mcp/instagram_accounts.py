@@ -462,12 +462,10 @@ class InstagramAccounts:
             # Cookie values stay in memory until Instaloader verifies the identity;
             # only the resulting local session is persisted with private file permissions.
             self._call(lambda: loader.context.update_cookies(cookies))
-            # Instaloader 4.16 determines is_logged_in from context.username,
-            # not from the ds_user_id cookie. Mark this temporary cookie-backed
-            # session as authenticated so test_login requests the logged-in
-            # fb_dtsg token; _verified_profile replaces the marker with the
-            # verified username immediately after identity verification.
-            self._call(lambda: loader.load_session("__cookie_import__", loader.save_session()))
+            # Match Instaloader 4.16.1's documented browser-cookie import flow:
+            # test_login() must run against the cookie-updated anonymous context.
+            # Only mark the context authenticated after Instagram returns the
+            # actual username; _verified_profile then reloads the verified session.
             profile = self._verified_profile(loader)
             expected_id = cookies.get("ds_user_id")
             if expected_id and profile["id"] != expected_id:
