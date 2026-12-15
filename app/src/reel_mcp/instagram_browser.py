@@ -217,7 +217,11 @@ class BrowserSessionManager:
     def viewer_id(self):
         try:
             result = self.call("viewer_id", timeout=45, expected_profile=str(self._expected_profile()))
-        except BrowserBridgeError:
+        except BrowserBridgeError as exc:
+            if exc.code == "browser_profile_mismatch":
+                raise ReelError("chrome_profile_mismatch", "The attached Chrome process is not using the selected Default profile.") from None
+            if exc.code == "browser_profile_unverified":
+                raise ReelError("chrome_profile_unverified", "Could not verify the profile attached to Chrome.") from None
             raise ReelError("browser_identity_unavailable", "Could not read the signed-in identity from the Instagram page in Chrome.") from None
         value = result.get("viewer_id")
         if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,24}", value) or value == "0":
