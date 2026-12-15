@@ -145,7 +145,7 @@ class Loader:
     def test_login(self):
         self.username_at_test_login = self.username
         valid_cookie_import = self.cookies.get("sessionid") == "secret-cookie"
-        valid_chrome_identity = self.cookies.get("ds_user_id") == "42"
+        valid_chrome_identity = getattr(self, "_reel_auth_mode", None) == "chrome" and self.cookies.get("ds_user_id") == "42"
         return "owner" if valid_cookie_import or valid_chrome_identity else None
 
     def save_session(self):
