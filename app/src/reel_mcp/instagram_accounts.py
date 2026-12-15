@@ -68,7 +68,11 @@ def parse_instagram_cookies(raw):
     """Parse a user-supplied Instagram Cookie header, JSON export, or Netscape file."""
     if not isinstance(raw, str) or not raw.strip():
         raise ReelError("invalid_cookie_format", "Paste an Instagram Cookie header or cookie export.")
-    if len(raw.encode("utf-8")) > COOKIE_MAX_BYTES:
+    try:
+        raw_size = len(raw.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ReelError("invalid_cookie_format", "The cookie data contains invalid characters.") from None
+    if raw_size > COOKIE_MAX_BYTES:
         raise ReelError("invalid_cookie_format", "The cookie data is too large (maximum 32 KiB).")
 
     text = raw.strip()
@@ -78,9 +82,9 @@ def parse_instagram_cookies(raw):
     def add(name, value, priority=0):
         if not isinstance(name, str) or not COOKIE_NAME.fullmatch(name):
             return
-        if not isinstance(value, str) or not value or len(value) > 8192:
+        if not isinstance(value, str) or not value or len(value) > 8192 or not value.isascii():
             return
-        if any(ord(char) < 0x20 or ord(char) == 0x7f for char in value):
+        if any(char.isspace() or char in '",;\\\\' for char in value):
             return
         if name not in cookies or priority >= priorities[name]:
             cookies[name] = value
