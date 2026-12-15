@@ -288,12 +288,8 @@ class InstagramAccounts:
             # the signed-in Chrome page; do not invoke Instaloader's mobile API.
             "iphone_support": False,
         }
-        # Browser-exported cookies are bound to the browser's User-Agent.
-        # Allow the local operator to supply the exact Chrome UA used to obtain
-        # the cookies instead of Instaloader's unrelated bundled default.
-        user_agent = os.environ.get("REEL_INSTAGRAM_USER_AGENT", "").strip()
-        if user_agent:
-            options["user_agent"] = user_agent
+        # InstagramSession ignores this header and executes requests in Chrome,
+        # so Chrome's real User-Agent and browser headers are used.
         return provider.Instaloader(**options)
 
     def _cooldown(self):
@@ -452,9 +448,7 @@ class InstagramAccounts:
         """Read the selected route without changing it or opening a connection."""
         with self.lock:
             self._cooldown()
-            route = resolve_route(self.proxy_data_dir)
-            validate_attached_chrome_route(route)
-            return route
+            return resolve_route(self.proxy_data_dir)
 
     def pause_browser_login(self):
         with self.lock:
@@ -668,7 +662,9 @@ class InstagramAccounts:
             if not item["is_video"]:
                 raise ReelError("not_video", "Only standalone videos can use the current video analyzer.")
             self._cooldown()
-            resolve_route(self.proxy_data_dir)
+            route = resolve_route(self.proxy_data_dir)
+            if state.get("auth_mode") == "chrome":
+                validate_attached_chrome_route(route)
             return public_fields(item)
 
     def _post(self, state, item):
@@ -684,8 +680,12 @@ class InstagramAccounts:
         from instaloader.nodeiterator import NodeIterator
         from instaloader.structures import PostComment, PostCommentAnswer
 
-        context = post._context
         provider = self._provider()
+        if getattr(provider, "instaloadercontext", None) is None:
+            # Offline fake providers keep their own comment iterator.
+            return post.get_comments()
+
+        context = post._context
         if not context.is_logged_in:
             raise ReelError("session_unverified", "The Chrome Instagram session is not authenticated.")
         if post.comments == 0:
@@ -786,7 +786,9 @@ class InstagramAccounts:
             if state["status"] != "connected":
                 raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
             try:
-                with self._network_route():
+                with self._network_route() as route:
+                    if state.get("auth_mode") == "chrome":
+                        validate_attached_chrome_route(route)
                     self._call(lambda: download_cdn(item.get("_thumbnail"), raw, 6 * 1024 * 1024))
             except ReelError as exc:
                 # A signed CDN URL can expire. Do not retry denied/rate-limited requests;
