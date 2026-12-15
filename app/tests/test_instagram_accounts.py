@@ -137,9 +137,9 @@ class Loader:
         self.cookies = dict(cookies)
 
     def test_login(self):
-        # Match Instaloader 4.16: context.is_logged_in depends on username,
-        # even when ds_user_id is already present in the cookie jar.
-        assert self.username
+        # Instaloader's browser-cookie importer verifies cookies before setting
+        # context.username. Record the order so the integration stays aligned.
+        self.username_at_test_login = self.username
         return "owner" if self.cookies.get("sessionid") == "secret-cookie" else None
 
     def save_session(self):
@@ -168,6 +168,14 @@ def test_new_loader_uses_configured_browser_user_agent(tmp_path, provider, monke
     monkeypatch.setenv("REEL_INSTAGRAM_USER_AGENT", user_agent)
     loader = InstagramAccounts(tmp_path, provider)._new_loader()
     assert loader.options["user_agent"] == user_agent
+
+
+def test_cookie_import_verifies_before_marking_context_logged_in(tmp_path, provider):
+    service = InstagramAccounts(tmp_path, provider)
+    result = connect(service)
+    loader = service.loaders[result["id"]]
+    assert loader.username_at_test_login is None
+    assert loader.username == "owner"
 
 
 def test_connect_persist_restore_disconnect(tmp_path, provider):
