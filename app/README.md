@@ -263,32 +263,31 @@ Install the account provider into the existing virtual environment:
 
     cd /mnt/oscartv-bitmagnet-disk/instagram-mcp
     .venv/bin/python -m pip install -e './app[instagram]'
-    .venv/bin/python -m playwright install chromium
+    .venv/bin/python -m playwright install chromium  # optional: isolated proxy smoke test only
     bash webui/start.sh
 
 Open http://127.0.0.1:8767/instagram or use the Instagram Accounts link in the analyzer.
-Choose Connect in browser. Socialyzer launches the installed Google Chrome Stable through
-Playwright with a dedicated persistent profile at data/instagram_chrome_profile. This profile
-is separate from your everyday Chrome profile and is created with owner-only directory
-permissions (0700). The default Chrome profile is never opened or read by Socialyzer.
-If Chrome is installed outside the standard location, set REEL_INSTAGRAM_CHROME_EXECUTABLE
-to its executable path before starting the WebUI.
+Choose Connect in browser. Socialyzer attaches over the loopback Chrome DevTools
+Protocol endpoint (default `http://127.0.0.1:9222`) to the already-running Google Chrome
+instance. It verifies the active profile using `chrome://version` before opening Instagram.
+The default profile path is `~/.config/google-chrome/Default`; override it with
+`REEL_INSTAGRAM_CHROME_PROFILE`. Override the local DevTools endpoint with
+`REEL_INSTAGRAM_CHROME_CDP_URL` if needed. The endpoint must remain loopback-only because
+DevTools access grants control over the browser.
 
-The first time, sign in manually to the same Google Account that stores your Meta passkey
-inside this dedicated Chrome profile and enable Passwords and passkeys sync if Chrome
-asks, so Google Password Manager can make the passkey available there. Then complete Instagram login and any security checks in that Chrome
-window, and click Finish connection in Socialyzer. The dedicated Chrome profile persists
-between runs, retaining its Google sign-in and browser state. Only cookies for the Instagram
-origin in that profile are imported and verified by Instaloader before storage; Socialyzer
-never receives passwords or OTPs. Treat data/instagram_chrome_profile as sensitive:
-do not commit, upload or share it. The window closes on successful connection, cancel,
-expiry (15 minutes) or app shutdown, while the profile itself remains on disk.
+The login opens in a new tab in that existing profile. Socialyzer never launches a second
+Chrome window, navigates an existing tab, closes the browser, or reads Google passwords
+or passkeys. On finish, cancel, expiry (15 minutes) or app shutdown, it closes only the
+Socialyzer login tab. Only cookies scoped to the Instagram origin are imported and verified
+by Instaloader before storage.
 
-If the proxy changes during login, start a new browser connection. Existing connected
-accounts do not need to log in again. If Google Chrome cannot launch, check the desktop
-display, Chrome installation, profile directory permissions and required system libraries.
-The Playwright Chromium installation above remains useful for the automated proxy smoke
-test; interactive account login uses Google Chrome, not bundled Chromium.
+Interactive login uses Chrome's own current network configuration. Select **System V2Ray**
+in the Socialyzer route settings and configure Chrome's system proxy to use the same local
+V2Ray SOCKS5/Mixed listener. An already-running Chrome process cannot be assigned a
+different per-tab SOCKS5 proxy through CDP, so Socialyzer rejects public-proxy mode for
+browser login rather than silently bypassing the selected route. Other account API requests
+continue to use the route selected in Socialyzer. The optional Playwright Chromium install
+above is only for the isolated automated proxy smoke test; it is not used for interactive login.
 Sessions are also saved locally as private JSON under data/instagram_accounts, not in Git.
 Disconnect removes the local Instagram session and catalog, not old reports.
 Check / refresh profile validates the session and records one profile snapshot per UTC day.
@@ -306,20 +305,20 @@ with the desired options. The server validates the reference against the account
 retrieves the video using that account, and passes it with metadata to the shared analysis engine.
 No whole video is downloaded while browsing. Original video retention follows the existing option.
 Images/carousels can be browsed but are not passed to the video analyzer.
-Reports are linked to account and shortcode. All account network operations (interactive browser login, session
-verification, profile/catalog/comments, thumbnails and video downloads) use the route selected in
-the Instagram connection settings. Choose exactly one route:
+Reports are linked to account and shortcode. Account API operations (session verification,
+profile/catalog/comments, thumbnails and video downloads) use the route selected in the Instagram
+connection settings:
 - **Public SOCKS5:** uses the currently selected and verified endpoint from Next Proxy in the analyzer.
 - **System V2Ray:** connects explicitly to the local V2Ray SOCKS5/Mixed listener, default
   `127.0.0.1:10808`. Change the port in the Instagram connection settings if your V2Ray inbound
-  uses another port. This does not depend on OS proxy inheritance or TUN mode.
-The route is pinned for the duration of each operation; the next operation uses the current selection,
-including with an already connected account. The system route is checked with a SOCKS5 handshake.
-If the selected route is unavailable, the operation fails without direct access or automatic rotation.
-Changing the route closes any pending browser login so a session cannot silently switch network paths.
-Stored catalogs, reports and cached thumbnails remain available locally. SOCKS5h resolves
-hostnames through the proxy. HTTPS certificate verification stays enabled, and environment
-proxy settings do not override the chosen endpoint. Public proxies remain untrusted: they see
+  uses another port. The listener is checked with a SOCKS5 handshake.
+
+Interactive browser login is different: it uses the existing Chrome profile and Chrome's own
+system proxy. Select **System V2Ray** and configure Chrome's system proxy to use the same local
+listener. Public SOCKS5 cannot be applied to an already-running Chrome profile; browser login
+fails closed if public mode is selected. Changing the Socialyzer route closes only its pending
+login tab. Stored catalogs, reports and cached thumbnails remain available locally.
+HTTPS certificate verification stays enabled. Public proxies remain untrusted: they see
 connection destinations and can disrupt traffic. Use a trusted network/proxy where possible.
 Instaloader is pinned to 4.16.1 because the integration adapts its module-local session factory;
 verify that contract before upgrading.
