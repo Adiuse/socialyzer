@@ -69,9 +69,19 @@ class InstagramSession(requests.Session):
 
     def send(self, request, **kwargs):
         parts = urlsplit(request.url)
-        if (parts.scheme != "https" or parts.hostname != "www.instagram.com"
+        host = (parts.hostname or "").lower()
+        if (parts.scheme == "https" and parts.port in (None, 443)
+                and any(host == domain or host.endswith("." + domain)
+                        for domain in ("cdninstagram.com", "fbcdn.net"))):
+            # Instaloader may HEAD media URLs while choosing the best video
+            # variant. Keep those cookie-free and on the selected SOCKS route.
+            request.headers.pop("Cookie", None)
+            request.headers.pop("Authorization", None)
+            request.headers.pop("User-Agent", None)
+            return InstagramCDNSession().send(request, **kwargs)
+        if (parts.scheme != "https" or host != "www.instagram.com"
                 or parts.username or parts.password or parts.port not in (None, 443)):
-            raise ReelError("access_denied", "Only the Instagram web origin is allowed in the Chrome transport.")
+            raise ReelError("access_denied", "Only Instagram web and CDN destinations are allowed.")
 
         body = request.body
         if body is None:
