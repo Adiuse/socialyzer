@@ -137,10 +137,12 @@ function safeHeaders(input) {
 async function fetchDocumentNavigation(activePage, url) {
   return await withPageLock(async () => {
     let response = null;
-    try {
-      response = await activePage.goto(url, {waitUntil: "domcontentloaded", timeout: 45000});
-    } catch (error) {
-      fail(safeCode(error, "fetch"), "document_navigation");
+    if (activePage.url() !== url) {
+      try {
+        response = await activePage.goto(url, {waitUntil: "domcontentloaded", timeout: 45000});
+      } catch (error) {
+        fail(safeCode(error, "fetch"), "document_navigation");
+      }
     }
     const finalUrl = activePage.url();
     const html = await activePage.content();
