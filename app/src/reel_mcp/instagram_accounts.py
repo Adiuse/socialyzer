@@ -379,19 +379,37 @@ class InstagramAccounts:
         if not checking and state["status"] != "connected":
             raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
         account_id = state["profile"]["id"]
-        if account_id not in self.loaders:
-            loader = self._new_loader()
-            if state.get("auth_mode") == "chrome":
-                validate_attached_chrome_route(resolve_route(self.proxy_data_dir))
-                # This is an identity marker only, not a browser cookie. The
-                # authenticated cookies remain inside Chrome and are never exported.
+        if state.get("auth_mode") == "chrome":
+            validate_attached_chrome_route(resolve_route(self.proxy_data_dir))
+            # Re-read the current viewer identity from the attached browser for
+            # every account operation. Never trust a stale Python-side marker
+            # after the user switches accounts in Chrome.
+            current_id = self.browser.viewer_id()
+            if current_id != account_id:
+                raise ReelError(
+                    "session_unverified",
+                    "The selected Chrome profile is signed into a different Instagram account. Reconnect the intended account.",
+                )
+            if account_id not in self.loaders:
+                loader = self._new_loader()
                 loader.context._session.cookies.set("ds_user_id", account_id)
+                loader.context._session.cookies.set("sessionid", f"chrome:{account_id}")
                 loader.context.username = state["profile"]["username"]
                 loader._reel_auth_mode = "chrome"
-            else:
-                # Legacy locally imported sessions remain readable for migration.
-                self._call(lambda: loader.load_session(state["profile"]["username"], state["session"]))
-                loader._reel_auth_mode = "cookie"
+                self.loaders[account_id] = loader
+            loader = self.loaders[account_id]
+            loader.context._session.cookies.set("ds_user_id", account_id)
+            loader.context._session.cookies.set("sessionid", f"chrome:{account_id}")
+            cache = getattr(loader.context, "_web_api_tokens_cache", None)
+            if isinstance(cache, dict):
+                cache.clear()
+            return loader
+
+        if account_id not in self.loaders:
+            loader = self._new_loader()
+            # Legacy locally imported sessions remain readable for migration.
+            self._call(lambda: loader.load_session(state["profile"]["username"], state["session"]))
+            loader._reel_auth_mode = "cookie"
             self.loaders[account_id] = loader
         return self.loaders[account_id]
 
@@ -438,7 +456,9 @@ class InstagramAccounts:
             state = {"catalogs": {}, "history": []}
         self._record_profile(state, profile)
         state["auth_mode"] = getattr(loader, "_reel_auth_mode", "cookie")
-        state["session"] = self._call(loader.save_session)
+        saved_session = self._call(loader.save_session)
+        state["session"] = ({"ds_user_id": account_id}
+                            if state["auth_mode"] == "chrome" else saved_session)
         self._write(state)
         self._invalidate(account_id)
         self.loaders[account_id] = loader
@@ -495,6 +515,7 @@ class InstagramAccounts:
             # Instaloader needs the viewer ID to run its web GraphQL identity
             # check. This ID comes from Instagram's page bootstrap, not a cookie.
             loader.context._session.cookies.set("ds_user_id", viewer_id)
+            loader.context._session.cookies.set("sessionid", f"chrome:{viewer_id}")
             loader._reel_auth_mode = "chrome"
             profile = self._verified_profile(loader)
             if profile["id"] != viewer_id:
