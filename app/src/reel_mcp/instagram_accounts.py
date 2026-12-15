@@ -102,16 +102,16 @@ def parse_instagram_cookies(raw):
         elif isinstance(exported, dict) and isinstance(exported.get("cookies"), list):
             entries = exported["cookies"]
         elif isinstance(exported, dict) and isinstance(exported.get("cookies"), dict):
-            entries = [{"name": name, "value": value}
+            entries = [{"name": name, "value": value, "domain": "instagram.com"}
                        for name, value in exported["cookies"].items()]
         elif isinstance(exported, dict):
-            entries = [{"name": name, "value": value}
+            entries = [{"name": name, "value": value, "domain": "instagram.com"}
                        for name, value in exported.items()
                        if name not in ("url", "domain", "path", "storeId")]
         else:
             raise ReelError("invalid_cookie_format", "The JSON cookie export must be an object or array.")
         for entry in entries:
-            if not isinstance(entry, dict) or not _instagram_cookie_domain(entry.get("domain", "instagram.com")):
+            if not isinstance(entry, dict) or not _instagram_cookie_domain(entry.get("domain", "")):
                 continue
             add(entry.get("name"), entry.get("value"),
                 1 if entry.get("path", "/") == "/" else 0)
