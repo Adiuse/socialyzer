@@ -87,7 +87,7 @@ class InstagramSession(requests.Session):
         # supplies its own authenticated cookies, browser headers and User-Agent.
         headers = {
             key: value for key, value in request.headers.items()
-            if key.lower() not in ("cookie", "user-agent", "host", "origin", "referer")
+            if key.lower() not in ("cookie", "user-agent", "host", "origin", "referer", "accept-language")
         }
         referer = request.headers.get("Referer", "")
         result = browser_manager().fetch(
