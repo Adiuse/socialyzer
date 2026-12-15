@@ -110,10 +110,7 @@ async function openInstagram(request) {
 async function viewerId() {
   const activePage = await ensureInstagramPage(false);
   return await withPageLock(async () => {
-    let response = null;
-    if (activePage.url() !== ORIGIN + "/") {
-      response = await activePage.goto(ORIGIN + "/", {waitUntil: "domcontentloaded", timeout: 45000});
-    }
+    const response = await activePage.goto(ORIGIN + "/", {waitUntil: "domcontentloaded", timeout: 45000});
     const currentUrl = activePage.url();
     if (/\/accounts\/login/i.test(currentUrl)) return {viewer_id: null, login_required: true};
     const html = await activePage.content();
