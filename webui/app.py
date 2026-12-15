@@ -260,9 +260,10 @@ async def instagram_request(request):
     try:
         if request.method=='POST':
             raw=bytearray()
+            body_limit=65536 if operation=='cookie-import' else 16384
             async for chunk in request.stream():
                 raw.extend(chunk)
-                if len(raw)>16384: return respond({'error':'Request too large'},413)
+                if len(raw)>body_limit: return respond({'error':'Request too large'},413)
             data=json.loads(raw or b'{}')
             if not isinstance(data,dict): raise ValueError('Expected JSON object')
         else:
@@ -280,6 +281,10 @@ async def instagram_request(request):
             result=await asyncio.to_thread(save_route_settings, SETTINGS.data_dir, data['mode'], data['system_port'])
         elif operation=='accounts' and request.method=='GET' and account_id is None:
             result=await asyncio.to_thread(INSTAGRAM.accounts)
+        elif operation=='cookie-import' and request.method=='POST' and account_id is None:
+            if set(data)!={'cookies'} or not isinstance(data.get('cookies'),str):
+                raise ValueError('Invalid cookie import payload')
+            result=await asyncio.to_thread(INSTAGRAM.import_cookie_text,data['cookies'])
         elif operation=='browser-status' and request.method=='GET' and account_id is None:
             result=await INSTAGRAM_BROWSER.status()
         elif operation=='browser-start' and request.method=='POST' and account_id is None and not data:
