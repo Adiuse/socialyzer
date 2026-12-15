@@ -177,7 +177,10 @@ async function fetchFromBrowser(request) {
     catch { fail("browser_invalid_request", "request_validation"); }
   }
   const activePage = await ensureInstagramPage(false, request.expected_profile);
-  if (method === "GET" && parsed.pathname === "/" && !parsed.search) {
+  // Instaloader's profile and post bootstrap requests must look like real
+  // document navigations so Instagram embeds the Polaris page data.
+  if (method === "GET" && !parsed.pathname.startsWith("/api/") &&
+      !parsed.pathname.startsWith("/graphql/")) {
     return await fetchDocumentNavigation(activePage, parsed.href);
   }
   try {
