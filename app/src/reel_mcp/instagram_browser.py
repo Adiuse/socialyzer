@@ -82,6 +82,14 @@ class BrowserSessionManager:
         self._pending_lock = threading.Lock()
         self._pending: dict[str, _Pending] = {}
         self._process: subprocess.Popen | None = None
+        self._configured_profile_dir = None
+
+    def configure_profile(self, profile_dir=None):
+        if profile_dir is not None:
+            self._configured_profile_dir = profile_dir
+
+    def _expected_profile(self):
+        return chrome_profile_path(self._configured_profile_dir)
 
     def check_installed(self):
         node = shutil.which("node")
@@ -185,7 +193,8 @@ class BrowserSessionManager:
                 self._pending.pop(request_id, None)
 
     def open_instagram(self, profile_dir=None):
-        profile = chrome_profile_path(profile_dir)
+        self.configure_profile(profile_dir)
+        profile = self._expected_profile()
         try:
             result = self.call("open_instagram", timeout=45, expected_profile=str(profile))
         except BrowserBridgeError as exc:
@@ -207,7 +216,7 @@ class BrowserSessionManager:
 
     def viewer_id(self):
         try:
-            result = self.call("viewer_id", timeout=45, expected_profile=str(chrome_profile_path()))
+            result = self.call("viewer_id", timeout=45, expected_profile=str(self._expected_profile()))
         except BrowserBridgeError:
             raise ReelError("browser_identity_unavailable", "Could not read the signed-in identity from the Instagram page in Chrome.") from None
         value = result.get("viewer_id")
@@ -223,7 +232,7 @@ class BrowserSessionManager:
             return self.call(
                 "fetch", timeout=timeout, url=url, method=method,
                 headers=headers, body_base64=body_base64, referer=referer,
-                expected_profile=str(chrome_profile_path()),
+                expected_profile=str(self._expected_profile()),
             )
         except BrowserBridgeError as exc:
             if exc.code == "browser_profile_mismatch":
@@ -288,6 +297,7 @@ class InstagramBrowserLogin:
     def __init__(self, accounts, profile_dir=None):
         self.accounts = accounts
         self.profile_dir = profile_dir
+        manager().configure_profile(profile_dir)
 
     async def status(self):
         return await asyncio.to_thread(manager().status)
