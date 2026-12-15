@@ -294,11 +294,16 @@ retrieves the video using that account, and passes it with metadata to the share
 No whole video is downloaded while browsing. Original video retention follows the existing option.
 Images/carousels can be browsed but are not passed to the video analyzer.
 Reports are linked to account and shortcode. All account network operations (interactive browser login, session
-verification, profile/catalog/comments, thumbnails and video downloads) require the same SOCKS5
-endpoint selected by Next Proxy in the analyzer. Select it before connecting an account.
-The selected route is pinned for the duration of each operation; the next operation uses the
-current selection, including with an already connected account. If no proxy is selected or the
-selected connection fails, the operation fails without direct access or automatic rotation.
+verification, profile/catalog/comments, thumbnails and video downloads) use the route selected in
+the Instagram connection settings. Choose exactly one route:
+- **Public SOCKS5:** uses the currently selected and verified endpoint from Next Proxy in the analyzer.
+- **System V2Ray:** connects explicitly to the local V2Ray SOCKS5/Mixed listener, default
+  `127.0.0.1:10808`. Change the port in the Instagram connection settings if your V2Ray inbound
+  uses another port. This does not depend on OS proxy inheritance or TUN mode.
+The route is pinned for the duration of each operation; the next operation uses the current selection,
+including with an already connected account. The system route is checked with a SOCKS5 handshake.
+If the selected route is unavailable, the operation fails without direct access or automatic rotation.
+Changing the route closes any pending browser login so a session cannot silently switch network paths.
 Stored catalogs, reports and cached thumbnails remain available locally. SOCKS5h resolves
 hostnames through the proxy. HTTPS certificate verification stays enabled, and environment
 proxy settings do not override the chosen endpoint. Public proxies remain untrusted: they see
