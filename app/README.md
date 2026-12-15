@@ -263,66 +263,57 @@ Install the account provider into the existing virtual environment:
 
     cd /mnt/oscartv-bitmagnet-disk/instagram-mcp
     .venv/bin/python -m pip install -e './app[instagram]'
-    .venv/bin/python -m playwright install chromium  # optional: isolated proxy smoke test only
     bash webui/start.sh
 
 Open http://127.0.0.1:8767/instagram or use the Instagram Accounts link in the analyzer.
-Choose Connect in browser. Socialyzer attaches over the loopback Chrome DevTools
-Protocol endpoint (default `http://127.0.0.1:9222`) to the already-running Google Chrome
-instance. It verifies the active profile using `chrome://version` before opening Instagram.
-The default profile path is `~/.config/google-chrome/Default`; override it with
-`REEL_INSTAGRAM_CHROME_PROFILE`. Override the local DevTools endpoint with
-`REEL_INSTAGRAM_CHROME_CDP_URL` if needed. The endpoint must remain loopback-only because
-DevTools access grants control over the browser.
+Choose **Import cookies** and paste one of these formats copied from your own signed-in
+Instagram session in Chrome:
 
-The login opens in a new tab in that existing profile. Socialyzer never launches a second
-Chrome window, navigates an existing tab, closes the browser, or reads Google passwords
-or passkeys. On finish, cancel, expiry (15 minutes) or app shutdown, it closes only the
-Socialyzer login tab. Only cookies scoped to the Instagram origin are imported and verified
-by Instaloader before storage.
+- The `Cookie` request header from Chrome DevTools → Network → a request to `instagram.com` → Headers.
+- A Chrome cookie-export JSON array/object.
+- A Netscape `cookies.txt` export.
 
-Interactive login uses Chrome's own current network configuration. Select **System V2Ray**
-in the Socialyzer route settings and configure Chrome's system proxy to use the same local
-V2Ray SOCKS5/Mixed listener. An already-running Chrome process cannot be assigned a
-different per-tab SOCKS5 proxy through CDP, so Socialyzer rejects public-proxy mode for
-browser login rather than silently bypassing the selected route. Other account API requests
-continue to use the route selected in Socialyzer. The optional Playwright Chromium install
-above is only for the isolated automated proxy smoke test; it is not used for interactive login.
-Sessions are also saved locally as private JSON under data/instagram_accounts, not in Git.
-Disconnect removes the local Instagram session and catalog, not old reports.
-Check / refresh profile validates the session and records one profile snapshot per UTC day.
-Security checkpoints must be completed in Instagram; there is no automated bypass.
+Only cookies scoped to `instagram.com` are accepted from structured exports. The importer
+requires `sessionid` and `csrftoken`; `ds_user_id` is checked when present. It verifies
+the resulting identity with Instaloader before saving anything. The pasted value is sent
+only to the local Socialyzer WebUI, is never returned in API responses or written to logs,
+and is cleared from the input after the attempt. Treat it as a password: never share it
+in chat or commit it to Git.
+
+Verified sessions are saved locally as private JSON under `data/instagram_accounts`
+(directory permissions 0700, session files 0600), not in Git. Disconnect removes the
+local Instagram session and catalog, not old reports. Check / refresh profile validates
+the session and records one profile snapshot per UTC day. Security checkpoints must be
+completed in Instagram; there is no automated bypass.
+
+Account API operations (session verification, profile/catalog/comments, thumbnails and
+video downloads) use the route selected in the Instagram connection settings:
+- **Public SOCKS5:** uses the currently selected and verified endpoint from Next Proxy in the analyzer.
+- **System V2Ray:** connects explicitly to the local V2Ray SOCKS5/Mixed listener, default
+  `127.0.0.1:10808`. Change the port in the Instagram connection settings if your V2Ray inbound
+  uses another port. The listener is checked with a SOCKS5 handshake.
+
+HTTPS certificate verification stays enabled. Public proxies remain untrusted: they see
+connection destinations and can disrupt traffic. Use a trusted network/proxy where possible.
+Instaloader is pinned to 4.16.1 because the integration adapts its module-local session factory;
+verify that contract before upgrading. A recognized rate limit pauses subsequent Instagram
+account network requests across all accounts for 15 minutes (including after restart); no
+automatic retries or access bypass.
 
 Overview reports statistics for loaded own content only. Posts, Reels and Saved are paginated;
 refresh starts a new scan, load more continues it, and search/sort operates on fetched content.
-An interrupted scan resumes from a saved Instaloader cursor when supported and still valid; otherwise Refresh explicitly starts a new scan without silently discarding the previously fetched catalog. Missing metrics remain unknown.
-Posts and reels can overlap and are reported separately. Private Insights (reach, watch time, etc.)
-are not inferred. Profile growth is recorded from the first connection onward.
+An interrupted scan resumes from a saved Instaloader cursor when supported and still valid;
+otherwise Refresh explicitly starts a new scan without silently discarding the previously
+fetched catalog. Missing metrics remain unknown. Posts and reels can overlap and are reported
+separately. Private Insights (reach, watch time, etc.) are not inferred. Profile growth is
+recorded from the first connection onward.
 
 Cards show thumbnails, caption, creator, available metrics and comments on demand.
 Analyze transfers the selected account/content reference to the existing analyzer; click Start
 with the desired options. The server validates the reference against the account catalog,
 retrieves the video using that account, and passes it with metadata to the shared analysis engine.
 No whole video is downloaded while browsing. Original video retention follows the existing option.
-Images/carousels can be browsed but are not passed to the video analyzer.
-Reports are linked to account and shortcode. Account API operations (session verification,
-profile/catalog/comments, thumbnails and video downloads) use the route selected in the Instagram
-connection settings:
-- **Public SOCKS5:** uses the currently selected and verified endpoint from Next Proxy in the analyzer.
-- **System V2Ray:** connects explicitly to the local V2Ray SOCKS5/Mixed listener, default
-  `127.0.0.1:10808`. Change the port in the Instagram connection settings if your V2Ray inbound
-  uses another port. The listener is checked with a SOCKS5 handshake.
+Images/carousels can be browsed but are not passed to the video analyzer. Reports are linked to
+account and shortcode.
 
-Interactive browser login is different: it uses the existing Chrome profile and Chrome's own
-system proxy. Select **System V2Ray** and configure Chrome's system proxy to use the same local
-listener. Public SOCKS5 cannot be applied to an already-running Chrome profile; browser login
-fails closed if public mode is selected. Changing the Socialyzer route closes only its pending
-login tab. Stored catalogs, reports and cached thumbnails remain available locally.
-HTTPS certificate verification stays enabled. Public proxies remain untrusted: they see
-connection destinations and can disrupt traffic. Use a trusted network/proxy where possible.
-Instaloader is pinned to 4.16.1 because the integration adapts its module-local session factory;
-verify that contract before upgrading.
-This feature uses a third-party Instagram client; live endpoint compatibility, including saved
-content and Reels, must be checked with a real account. A recognized rate limit pauses subsequent Instagram account network requests across all accounts for 15 minutes (including after restart); no automatic retries or access bypass.
-
-Local tests: from app, run python -m pytest tests/test_instagram_accounts.py.
+Local tests: from app, run `python -m pytest tests/test_instagram_accounts.py`.
