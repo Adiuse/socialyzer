@@ -85,8 +85,9 @@ def test_instaloader_web_sessions_use_chrome_and_cdn_uses_selected_proxy(tmp_pat
             assert isinstance(session, InstagramSession)
             session.get("https://www.instagram.com/api/v1/copied-session/")
 
-        with pytest.raises(instaloader.exceptions.IPhoneSupportDisabledException):
+        with pytest.raises(ReelError) as err:
             loader.context.get_iphone_json("api/v1/mobile-only/", {})
+        assert err.value.code == "access_denied"
 
         output = io.BytesIO()
         download_cdn("https://scontent.cdninstagram.com/example.jpg", output, 4096)
