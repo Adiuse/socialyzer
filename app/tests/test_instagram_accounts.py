@@ -128,6 +128,7 @@ class Profile:
 class Loader:
     def __init__(self, **kwargs):
         assert kwargs["max_connection_attempts"] == 1
+        self.options = dict(kwargs)
         self.context = self
         self.username = None
         self.cookies = {}
@@ -157,6 +158,16 @@ def provider():
     return SimpleNamespace(Instaloader=Loader, Profile=Profile,
                            exceptions=SimpleNamespace(InvalidArgumentException=ValueError),
                            Post=SimpleNamespace(from_shortcode=lambda ctx, code: item(code, owner=99)))
+
+
+def test_new_loader_uses_configured_browser_user_agent(tmp_path, provider, monkeypatch):
+    user_agent = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    )
+    monkeypatch.setenv("REEL_INSTAGRAM_USER_AGENT", user_agent)
+    loader = InstagramAccounts(tmp_path, provider)._new_loader()
+    assert loader.options["user_agent"] == user_agent
 
 
 def test_connect_persist_restore_disconnect(tmp_path, provider):
