@@ -517,7 +517,7 @@ class InstagramAccounts:
             if not item["is_video"]:
                 raise ReelError("not_video", "Only standalone videos can use the current video analyzer.")
             self._cooldown()
-            require_selected_proxy(self.proxy_data_dir)
+            resolve_route(self.proxy_data_dir)
             return public_fields(item)
 
     def _post(self, state, item):
