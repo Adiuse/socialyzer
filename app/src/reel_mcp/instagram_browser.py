@@ -153,6 +153,7 @@ async def launch_browser(route, profile_dir):
     profile = prepare_chrome_profile(profile_dir)
     chrome_options = chrome_launch_options()
     manager = await async_playwright().start()
+    context = None
     try:
         context = await manager.chromium.launch_persistent_context(
             str(profile),
@@ -165,6 +166,9 @@ async def launch_browser(route, profile_dir):
         # Closing a persistent context also closes its browser process.
         return manager, context.browser, context
     except BaseException:
+        if context is not None:
+            with suppress(Exception):
+                await context.close()
         with suppress(Exception):
             await manager.stop()
         raise
