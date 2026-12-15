@@ -136,6 +136,9 @@ class Loader:
         self.cookies = dict(cookies)
 
     def test_login(self):
+        # Match Instaloader 4.16: context.is_logged_in depends on username,
+        # even when ds_user_id is already present in the cookie jar.
+        assert self.username
         return "owner" if self.cookies.get("sessionid") == "secret-cookie" else None
 
     def save_session(self):
