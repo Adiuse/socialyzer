@@ -7,7 +7,6 @@ CDN media downloads remain cookie-free and use the explicitly selected SOCKS5 ro
 from __future__ import annotations
 
 import base64
-import io
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
@@ -133,7 +132,6 @@ class InstagramSession(requests.Session):
         response._content = content
         response._content_consumed = True
         response.encoding = requests.utils.get_encoding_from_headers(response.headers)
-        response.raw = io.BytesIO(content)
         if status == 429:
             response.close()
             raise ReelError("rate_limited", "Instagram limited requests; wait before retrying.")
