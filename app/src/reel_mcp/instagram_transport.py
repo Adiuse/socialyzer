@@ -1,28 +1,30 @@
-"""Fail-closed SOCKS5 transport for authorized Instagram accounts.
+"""Instagram transport through the user's authenticated Chrome page.
 
-Instaloader 4.16.1 creates fresh requests sessions for login, load_session,
-anonymous requests and copies used by GraphQL/mobile API. Its context module
-does not expose a session factory. Adapt that module alone, not requests
-globally, and bind the selected endpoint to each account network operation.
+Instaloader's web requests run inside the attached Chrome profile using the
+Hubsup Puppeteer bridge. Chrome owns cookies; they are never exported to Python.
+CDN media downloads remain cookie-free and use the explicitly selected SOCKS5 route.
 """
 from __future__ import annotations
 
+import base64
+import io
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
 from urllib.parse import urlsplit
 
 import requests
+from requests.structures import CaseInsensitiveDict
 
 from . import proxy_pool
 from .errors import ReelError
+from .instagram_browser import manager as browser_manager
 
 _ROUTE = ContextVar("instagram_selected_proxy", default=None)
 _INSTALL_LOCK = Lock()
 
 
 def require_selected_proxy(data_dir):
-    """Use the same persisted selection as the existing Next Proxy UI."""
     endpoint = proxy_pool.selected_proxy(data_dir)
     if not endpoint:
         raise ReelError("proxy_required", "Select a SOCKS5 proxy using Next Proxy in the analyzer first.")
@@ -31,7 +33,6 @@ def require_selected_proxy(data_dir):
 
 @contextmanager
 def proxy_route(route):
-    """Bind one explicit SOCKS5h route for a complete network operation."""
     if not isinstance(route, str):
         raise ReelError("proxy_required", "A SOCKS5 route is required.")
     parts = urlsplit(route)
@@ -48,7 +49,6 @@ def proxy_route(route):
 
 @contextmanager
 def selected_proxy_route(data_dir):
-    """Backward-compatible public-proxy route binding."""
     with proxy_route(require_selected_proxy(data_dir)) as route:
         yield route
 
@@ -61,9 +61,69 @@ def current_proxy_url():
 
 
 class InstagramSession(requests.Session):
-    """Enforce the chosen SOCKS5h route and certificate validation on every send."""
-    media_only = False
+    """Requests-compatible adapter that executes Instagram web calls in Chrome."""
+    def __init__(self):
+        super().__init__()
+        self.trust_env = False
+        self.verify = True
 
+    def send(self, request, **kwargs):
+        parts = urlsplit(request.url)
+        if (parts.scheme != "https" or parts.hostname != "www.instagram.com"
+                or parts.username or parts.password or parts.port not in (None, 443)):
+            raise ReelError("access_denied", "Only the Instagram web origin is allowed in the Chrome transport.")
+
+        body = request.body
+        if body is None:
+            body_bytes = b""
+        elif isinstance(body, str):
+            body_bytes = body.encode("utf-8")
+        elif isinstance(body, (bytes, bytearray, memoryview)):
+            body_bytes = bytes(body)
+        else:
+            raise ReelError("access_denied", "Unsupported Instagram request body type.")
+
+        # Never forward a Python cookie jar or a synthetic User-Agent. Chrome
+        # supplies its own authenticated cookies, browser headers and User-Agent.
+        headers = {
+            key: value for key, value in request.headers.items()
+            if key.lower() not in ("cookie", "user-agent", "host", "origin", "referer")
+        }
+        referer = request.headers.get("Referer", "")
+        result = browser_manager().fetch(
+            url=request.url,
+            method=request.method,
+            headers=headers,
+            body_base64=base64.b64encode(body_bytes).decode("ascii") if body_bytes else "",
+            referer=referer,
+            timeout=60,
+        )
+
+        try:
+            content = base64.b64decode(result.get("body_base64", ""), validate=True)
+            status = int(result["status"])
+            response_headers = CaseInsensitiveDict(dict(result.get("headers", [])))
+        except (ValueError, TypeError, KeyError):
+            raise ReelError("browser_transport_error", "Chrome returned an invalid Instagram response.") from None
+
+        response = requests.Response()
+        response.status_code = status
+        response.reason = str(result.get("status_text") or "")
+        response.headers = response_headers
+        response.url = str(result.get("url") or request.url)
+        response.request = request
+        response._content = content
+        response._content_consumed = True
+        response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+        response.raw = io.BytesIO(content)
+        if status == 429:
+            response.close()
+            raise ReelError("rate_limited", "Instagram limited requests; wait before retrying.")
+        return response
+
+
+class InstagramCDNSession(requests.Session):
+    """Cookie-free media transport pinned to the selected SOCKS5 route."""
     def __init__(self):
         super().__init__()
         self.trust_env = False
@@ -73,34 +133,29 @@ class InstagramSession(requests.Session):
         proxy = current_proxy_url()
         parts = urlsplit(request.url)
         host = (parts.hostname or "").lower()
-        domains = ("cdninstagram.com", "fbcdn.net") if self.media_only else ("instagram.com",)
+        allowed = ("cdninstagram.com", "fbcdn.net")
         if (parts.scheme != "https" or parts.username or parts.password
                 or parts.port not in (None, 443)
-                or not any(host == domain or host.endswith("." + domain) for domain in domains)):
-            raise ReelError("access_denied", "Unexpected Instagram HTTPS destination was refused.")
-        # Session settings, caller-supplied proxy overrides and environment proxy
-        # bypass rules cannot replace the selected route. Redirect sends pass here too.
+                or not any(host == domain or host.endswith("." + domain) for domain in allowed)):
+            raise ReelError("access_denied", "Unexpected Instagram CDN destination was refused.")
         kwargs["proxies"] = {"http": proxy, "https": proxy, "all": proxy}
         kwargs["verify"] = True
         kwargs["cert"] = None
         try:
             response = super().send(request, **kwargs)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-            raise ReelError("proxy_connection_failed",
-                            "Connection through the selected SOCKS5 proxy failed. Check the proxy and retry manually.") from None
+            raise ReelError(
+                "proxy_connection_failed",
+                "Connection through the selected SOCKS5 proxy failed. Check the proxy and retry manually.",
+            ) from None
         if response.status_code == 429:
             response.close()
             raise ReelError("rate_limited", "Instagram limited requests; wait before retrying.")
         return response
 
 
-class InstagramCDNSession(InstagramSession):
-    """Independent cookie-free media transport using the same operation route."""
-    media_only = True
-
-
 class _InstaloaderRequests:
-    """Module-local facade: all other requests attributes remain unchanged."""
+    """Module-local facade; never patches requests globally."""
     Session = InstagramSession
 
     def __getattr__(self, name):
@@ -108,11 +163,9 @@ class _InstaloaderRequests:
 
 
 def install_instaloader_transport(provider):
-    """Adapt only the verified Instaloader context session creation points."""
+    """Adapt only Instaloader's module-local requests.Session factory."""
     context_module = getattr(provider, "instaloadercontext", None)
     if context_module is None:
-        # Injected offline providers do not create real Instaloader sessions.
-        # The real package imports this module during initialization.
         if getattr(provider, "__name__", "") == "instaloader":
             raise ReelError("dependency_missing", "Unsupported Instaloader transport API.")
         return
