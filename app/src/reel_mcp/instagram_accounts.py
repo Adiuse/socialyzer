@@ -14,8 +14,8 @@ from threading import RLock
 from urllib.parse import urlsplit
 
 from .errors import ReelError
-from .instagram_transport import (InstagramCDNSession, install_instaloader_transport,
-                                  require_selected_proxy, selected_proxy_route)
+from .instagram_transport import InstagramCDNSession, install_instaloader_transport
+from .instagram_proxy import instagram_proxy_route, resolve_route
 from .providers.base import ReelMedia
 
 ACCOUNT = re.compile(r"[0-9]{1,24}")
@@ -201,7 +201,7 @@ class InstagramAccounts:
 
     def _network_route(self):
         self._cooldown()
-        return selected_proxy_route(self.proxy_data_dir)
+        return instagram_proxy_route(self.proxy_data_dir)
 
     def _call(self, func):
         """Never expose third-party exception text (which may contain secrets)."""
@@ -333,7 +333,7 @@ class InstagramAccounts:
         """Read the selected route without changing it or opening a connection."""
         with self.lock:
             self._cooldown()
-            return require_selected_proxy(self.proxy_data_dir)
+            return resolve_route(self.proxy_data_dir)
 
     def pause_browser_login(self):
         with self.lock:
@@ -517,7 +517,7 @@ class InstagramAccounts:
             if not item["is_video"]:
                 raise ReelError("not_video", "Only standalone videos can use the current video analyzer.")
             self._cooldown()
-            require_selected_proxy(self.proxy_data_dir)
+            resolve_route(self.proxy_data_dir)
             return public_fields(item)
 
     def _post(self, state, item):

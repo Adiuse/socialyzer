@@ -30,14 +30,27 @@ def require_selected_proxy(data_dir):
 
 
 @contextmanager
-def selected_proxy_route(data_dir):
-    """Pin one proxy for a complete operation; never select or rotate here."""
-    route = require_selected_proxy(data_dir)
+def proxy_route(route):
+    """Bind one explicit SOCKS5h route for a complete network operation."""
+    if not isinstance(route, str):
+        raise ReelError("proxy_required", "A SOCKS5 route is required.")
+    parts = urlsplit(route)
+    if (parts.scheme != "socks5h" or not parts.hostname or parts.port is None
+            or parts.username is not None or parts.password is not None
+            or parts.path not in ("", "/")):
+        raise ReelError("invalid_proxy", "The selected SOCKS5 route is invalid.")
     token = _ROUTE.set(route)
     try:
         yield route
     finally:
         _ROUTE.reset(token)
+
+
+@contextmanager
+def selected_proxy_route(data_dir):
+    """Backward-compatible public-proxy route binding."""
+    with proxy_route(require_selected_proxy(data_dir)) as route:
+        yield route
 
 
 def current_proxy_url():
