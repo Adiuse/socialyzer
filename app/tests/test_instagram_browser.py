@@ -274,7 +274,12 @@ def test_prepare_chrome_profile_is_private_and_never_uses_default_profile(tmp_pa
 def test_browser_options_keep_google_sync_inside_selected_proxy():
     options = browser_options("socks5h://8.8.8.8:1080")
     assert options["proxy"] == {"server": "socks5://8.8.8.8:1080", "bypass": "<-loopback>"}
-    assert options["ignore_default_args"] == ["--disable-background-networking"]
+    assert options["ignore_default_args"] == [
+        "--disable-background-networking",
+        "--disable-sync",
+        "--password-store=basic",
+        "--enable-automation",
+    ]
     assert "--disable-background-networking" not in options["args"]
     assert "--disable-quic" in options["args"]
     assert any(arg.startswith("--host-resolver-rules=") for arg in options["args"])
@@ -318,6 +323,11 @@ def test_launch_browser_uses_persistent_branded_chrome_profile(monkeypatch, tmp_
     assert calls["kwargs"]["viewport"] is None
     assert calls["kwargs"]["accept_downloads"] is False
     assert calls["kwargs"]["ignore_https_errors"] is False
-    assert calls["kwargs"]["ignore_default_args"] == ["--disable-background-networking"]
+    assert calls["kwargs"]["ignore_default_args"] == [
+        "--disable-background-networking",
+        "--disable-sync",
+        "--password-store=basic",
+        "--enable-automation",
+    ]
     assert calls["kwargs"]["proxy"]["server"] == "socks5://8.8.8.8:1080"
     assert profile.stat().st_mode & 0o777 == 0o700
