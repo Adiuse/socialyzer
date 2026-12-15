@@ -66,6 +66,13 @@ class InstagramSession(requests.Session):
         super().__init__()
         self.trust_env = False
         self.verify = True
+        self._cdn_session = InstagramCDNSession()
+
+    def close(self):
+        try:
+            self._cdn_session.close()
+        finally:
+            super().close()
 
     def send(self, request, **kwargs):
         parts = urlsplit(request.url)
@@ -78,7 +85,7 @@ class InstagramSession(requests.Session):
             request.headers.pop("Cookie", None)
             request.headers.pop("Authorization", None)
             request.headers.pop("User-Agent", None)
-            return InstagramCDNSession().send(request, **kwargs)
+            return self._cdn_session.send(request, **kwargs)
         if (parts.scheme != "https" or host != "www.instagram.com"
                 or parts.username or parts.password or parts.port not in (None, 443)):
             raise ReelError("access_denied", "Only Instagram web and CDN destinations are allowed.")
