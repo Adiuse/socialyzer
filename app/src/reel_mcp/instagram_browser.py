@@ -1,17 +1,94 @@
-"""Interactive, isolated browser login for the local Instagram account library."""
+"""Interactive, isolated Google Chrome login for the local Instagram account library."""
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
+import shutil
 import time
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from .errors import ReelError
 
 LOGIN_URL = "https://www.instagram.com/accounts/login/"
 LOGIN_TIMEOUT = 15 * 60
+CHROME_EXECUTABLE_ENV = "REEL_INSTAGRAM_CHROME_EXECUTABLE"
+
+
+def chrome_launch_options():
+    """Select branded Google Chrome, never silently fall back to bundled Chromium."""
+    configured = os.environ.get(CHROME_EXECUTABLE_ENV, "").strip()
+    if configured:
+        executable = shutil.which(configured) or str(Path(configured).expanduser())
+        path = Path(executable)
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise ReelError(
+                "chrome_missing",
+                f"{CHROME_EXECUTABLE_ENV} must point to an executable Google Chrome binary.",
+            )
+        return {"executable_path": str(path.resolve())}
+
+    if shutil.which("google-chrome-stable") or shutil.which("google-chrome"):
+        # Playwright's branded channel lookup is preferable to a hard-coded
+        # executable_path for the system Chrome installation.
+        return {"channel": "chrome"}
+
+    for candidate in (
+        Path("/opt/google/chrome/google-chrome"),
+        Path("/usr/bin/google-chrome-stable"),
+        Path("/usr/bin/google-chrome"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return {"executable_path": str(candidate)}
+
+    raise ReelError(
+        "chrome_missing",
+        "Google Chrome Stable was not found. Install Google Chrome or set "
+        f"{CHROME_EXECUTABLE_ENV} to its executable path.",
+    )
+
+
+def prepare_chrome_profile(profile_dir):
+    """Create a private automation profile and reject Chrome's everyday profile."""
+    if profile_dir is None:
+        raise ReelError(
+            "chrome_profile_unavailable",
+            "A dedicated Socialyzer Chrome profile directory is not configured.",
+        )
+
+    candidate = Path(profile_dir).expanduser()
+    if candidate.is_symlink():
+        raise ReelError(
+            "chrome_profile_unavailable",
+            "The dedicated Socialyzer Chrome profile must not be a symbolic link.",
+        )
+    profile = candidate.resolve()
+    home_config = Path.home() / ".config"
+    protected_roots = (
+        home_config / "google-chrome",
+        home_config / "chromium",
+        home_config / "google-chrome-beta",
+        home_config / "google-chrome-unstable",
+    )
+    if any(profile == root or root in profile.parents for root in protected_roots):
+        raise ReelError(
+            "unsafe_chrome_profile",
+            "Socialyzer cannot use your everyday Chrome or Chromium profile. "
+            "Use a separate dedicated profile directory.",
+        )
+
+    try:
+        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(profile, 0o700)
+    except OSError:
+        raise ReelError(
+            "chrome_profile_unavailable",
+            "Could not create or secure the dedicated Socialyzer Chrome profile directory.",
+        ) from None
+    return profile
 
 
 def browser_options(route, *, headless=False, sandbox=True):
@@ -24,13 +101,16 @@ def browser_options(route, *, headless=False, sandbox=True):
         "headless": headless,
         "chromium_sandbox": sandbox,
         "proxy": {"server": "socks5://" + parts.netloc, "bypass": "<-loopback>"},
+        # Playwright disables Chrome background networking by default. Remove
+        # only that flag so Google Account / Password Manager sync and passkey
+        # handoff can work; all browser traffic still uses the selected proxy.
+        "ignore_default_args": ["--disable-background-networking"],
         "args": [
-            # Exclude the proxy itself from the DNS guard; Chromium's
-            # host resolver also processes literal-IP proxy endpoints.
+            # Exclude the proxy itself from the DNS guard; Chrome's host
+            # resolver also processes literal-IP proxy endpoints.
             f"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE {parts.hostname}",
             "--disable-quic",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-            "--disable-background-networking",
         ],
     }
 
@@ -57,15 +137,27 @@ def session_cookies(entries):
     return cookies
 
 
-async def launch_browser(route):
+async def launch_browser(route, profile_dir):
+    """Launch branded Chrome with a persistent, isolated Socialyzer profile."""
     try:
         from playwright.async_api import async_playwright
     except ImportError:
-        raise ReelError("dependency_missing", "Install reel-mcp[instagram] and Playwright Chromium.") from None
+        raise ReelError("dependency_missing", "Install reel-mcp[instagram] and Playwright.") from None
+
+    profile = prepare_chrome_profile(profile_dir)
+    chrome_options = chrome_launch_options()
     manager = await async_playwright().start()
     try:
-        browser = await manager.chromium.launch(**browser_options(route))
-        return manager, browser
+        context = await manager.chromium.launch_persistent_context(
+            str(profile),
+            **chrome_options,
+            **browser_options(route),
+            ignore_https_errors=False,
+            accept_downloads=False,
+            viewport=None,
+        )
+        # Closing a persistent context also closes its browser process.
+        return manager, context.browser, context
     except BaseException:
         with suppress(Exception):
             await manager.stop()
@@ -85,10 +177,11 @@ class PendingLogin:
 
 
 class InstagramBrowserLogin:
-    """One explicitly initiated browser window; never read the user's other browsers."""
-    def __init__(self, accounts, launcher=launch_browser, timeout=LOGIN_TIMEOUT):
+    """One explicitly initiated window using Socialyzer's own persistent Chrome profile."""
+    def __init__(self, accounts, launcher=None, timeout=LOGIN_TIMEOUT, profile_dir=None):
         self.accounts = accounts
-        self.launcher = launcher
+        self.profile_dir = Path(profile_dir) if profile_dir is not None else None
+        self.launcher = launcher or (lambda route: launch_browser(route, self.profile_dir))
         self.timeout = timeout
         self.lock = asyncio.Lock()
         self.pending = None
@@ -96,8 +189,8 @@ class InstagramBrowserLogin:
 
     def _active(self):
         entry = self.pending
-        return bool(entry and entry.expires > time.monotonic()
-                    and entry.browser.is_connected()
+        browser_alive = bool(entry and (entry.browser is None or entry.browser.is_connected()))
+        return bool(entry and entry.expires > time.monotonic() and browser_alive
                     and any(not p.is_closed() for p in entry.context.pages))
 
     async def _close_locked(self):
@@ -108,8 +201,9 @@ class InstagramBrowserLogin:
             entry.expiry_task.cancel()
         with suppress(Exception):
             await entry.context.close()
-        with suppress(Exception):
-            await entry.browser.close()
+        if entry.browser is not None:
+            with suppress(Exception):
+                await entry.browser.close()
         with suppress(Exception):
             await entry.manager.stop()
 
@@ -157,13 +251,12 @@ class InstagramBrowserLogin:
             self.last_error = None
             manager = browser = context = None
             try:
-                manager, browser = await self.launcher(route)
-                context = await browser.new_context(ignore_https_errors=False, accept_downloads=False)
+                manager, browser, context = await self.launcher(route)
                 entry = PendingLogin(secrets.token_urlsafe(24), route, manager, browser, context,
                                      time.monotonic() + self.timeout)
                 self.pending = entry
                 context.on("response", lambda response: self._response(entry, response))
-                page = await context.new_page()
+                page = context.pages[0] if context.pages else await context.new_page()
                 await page.goto(LOGIN_URL, wait_until="commit", timeout=30000)
                 if entry.limited:
                     await asyncio.to_thread(self.accounts.pause_browser_login)
@@ -187,9 +280,12 @@ class InstagramBrowserLogin:
                 if isinstance(exc, (ReelError, asyncio.CancelledError)):
                     raise
                 # Do not expose Playwright logs, URLs containing tokens or profile details.
-                raise ReelError("browser_launch_failed",
-                                "Could not open Instagram in the login browser. Check the selected proxy, "
-                                "desktop display and Playwright Chromium installation.") from None
+                raise ReelError(
+                    "browser_launch_failed",
+                    "Could not open Google Chrome for Instagram login. Check the selected proxy, "
+                    "desktop display, Chrome installation and dedicated profile permissions. "
+                    "Close any other Socialyzer login window using the same profile.",
+                ) from None
 
     async def finish(self, token):
         async with self.lock:
