@@ -400,6 +400,48 @@ def test_webui_account_to_report_pipeline(tmp_path, provider, monkeypatch, clips
         client.__exit__(None, None, None)
 
 
+def test_webui_manual_cookie_import_endpoint(tmp_path, provider, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from starlette.testclient import TestClient
+
+    monkeypatch.setenv("MCP_ROOT", str(tmp_path))
+    monkeypatch.setenv("REEL_DATA_DIR", str(tmp_path / "data"))
+    path = Path(__file__).resolve().parents[2] / "webui" / "app.py"
+    spec = importlib.util.spec_from_file_location("socialyzer_cookie_import_test", path)
+    webui = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(webui)
+    webui.INSTAGRAM.provider = provider
+
+    base = "http://127.0.0.1:8767"
+    headers = {"Origin": base, "X-Reel-UI": "1"}
+    client = TestClient(webui.app, base_url=base)
+    client.__enter__()
+    try:
+        blocked = client.post("/api/instagram/cookie-import", json={
+            "cookies": "sessionid=secret-cookie; csrftoken=fake-csrf; ds_user_id=42"
+        })
+        assert blocked.status_code == 403
+
+        response = client.post("/api/instagram/cookie-import", headers=headers, json={
+            "cookies": "Cookie: sessionid=secret-cookie; csrftoken=fake-csrf; ds_user_id=42"
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == "42"
+        assert "secret-cookie" not in response.text
+
+        accounts = client.get("/api/instagram/accounts").json()
+        assert len(accounts) == 1 and accounts[0]["id"] == "42"
+        assert "session" not in accounts[0]
+
+        bad = client.post("/api/instagram/cookie-import", headers=headers,
+                          json={"cookies": "not-a-valid-cookie"})
+        assert bad.status_code == 400
+        assert "secret-cookie" not in bad.text
+    finally:
+        client.__exit__(None, None, None)
+
+
 def test_instaloader_api_contract():
     """Check the installed library's public API rather than just the fake provider."""
     import inspect
