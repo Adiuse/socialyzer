@@ -145,7 +145,9 @@ class Loader:
         return dict(self.cookies)
 
     def load_session(self, username, session):
-        assert session["sessionid"] == "secret-cookie"
+        # Instaloader loads the cookie jar without validating it. Authentication
+        # is established only by test_login; invalid cookies must therefore
+        # produce session_unverified rather than a fake-provider AssertionError.
         self.cookies = dict(session)
         self.username = username
 
