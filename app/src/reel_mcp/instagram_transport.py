@@ -78,6 +78,7 @@ class InstagramSession(requests.Session):
         parts = urlsplit(request.url)
         host = (parts.hostname or "").lower()
         if (parts.scheme == "https" and parts.port in (None, 443)
+                and not parts.username and not parts.password
                 and any(host == domain or host.endswith("." + domain)
                         for domain in ("cdninstagram.com", "fbcdn.net"))):
             # Instaloader may HEAD media URLs while choosing the best video
