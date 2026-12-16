@@ -42,12 +42,12 @@ When Instagram refuses an anonymous request, the tool says so and tells the mode
 
 ## Quick start
 
-Requirements: Python 3.10 or newer, and `ffmpeg` (macOS: `brew install ffmpeg`; Debian/Ubuntu: `apt install ffmpeg`).
+Requirements: Python 3.11 or newer, and `ffmpeg` (macOS: `brew install ffmpeg`; Debian/Ubuntu: `apt install ffmpeg`). The Python dependencies install yt-dlp's EJS scripts and Deno runtime for public YouTube downloads. FFmpeg combines separate audio and video streams when needed.
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[transcribe]"     # drop [transcribe] to skip speech-to-text
-python -m reel_mcp doctor          # checks ffmpeg, yt-dlp and transcription
+python -m reel_mcp doctor          # checks ffmpeg, yt-dlp, EJS, Deno and transcription
 python -m reel_mcp warmup          # optional: download the speech model now (~140 MB for "base")
 python -m reel_mcp serve
 ```
@@ -223,7 +223,8 @@ datacenter IPs, so a cloud deployment may rely more on uploads than a home machi
 
 | Symptom | Fix |
 |---|---|
-| `not_public` for a reel you can open while logged out | Instagram is rate-limiting your IP. Wait, try from another network, run `pip install -U yt-dlp`, or upload the file |
+| `not_public` for a reel you can open while logged out | Instagram is rate-limiting your IP. Wait, try from another network, run `pip install -U 'yt-dlp[default,deno]'`, or upload the file |
+| YouTube `format_unavailable` | Update the backend with `pip install -U 'yt-dlp[default,deno]'`, run `python -m reel_mcp doctor`, and inspect yt-dlp warnings in the server logs; list the available formats with `python -m yt_dlp -v -F URL` using the same network/proxy as the backend. |
 | `421 Invalid Host header` | Add the hostname to `REEL_ALLOWED_HOSTS` |
 | `401 unauthorized` | Send `Authorization: Bearer <REEL_AUTH_TOKEN>` |
 | Transcript says "Transcription disabled" | `pip install 'reel-mcp[transcribe]'` |
