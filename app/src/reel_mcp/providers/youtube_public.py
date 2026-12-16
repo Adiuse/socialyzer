@@ -7,8 +7,10 @@ Instalyzer UI and does not rotate during an individual download.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -20,13 +22,7 @@ from .base import ReelMedia, purge_older_than
 
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
-
-
-class _SilentLogger:
-    def debug(self, msg: str) -> None: ...
-    def info(self, msg: str) -> None: ...
-    def warning(self, msg: str) -> None: ...
-    def error(self, msg: str) -> None: ...
+LOG = logging.getLogger(__name__)
 
 
 def _clean(message: str) -> str:
@@ -38,12 +34,14 @@ def _clean(message: str) -> str:
 def _ydl_options(settings: Settings, out_dir: Path) -> dict:
     return {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "noprogress": True,
-        "logger": _SilentLogger(),
+        "logger": LOG,
         "noplaylist": True,
-        # Prefer a single file containing audio and video; cap preferred quality at 1080p.
-        "format": "best[height<=1080]/best",
+        # The current YouTube clients may expose only separate video/audio streams.
+        # FFmpeg merges them; res (shorter dimension) also handles vertical Shorts.
+        "format": "bv*+ba/b",
+        "format_sort": ["res:1080"],
         "outtmpl": str(out_dir / "video.%(ext)s"),
         "max_filesize": settings.max_video_mb * 1024 * 1024,
         "socket_timeout": 20,
@@ -107,6 +105,16 @@ def _discard(out_dir: Path) -> None:
         pass
 
 
+def _completed_files(out_dir: Path) -> list[Path]:
+    # Separated streams use video.f<format_id>.<ext>; temporary files must never
+    # be returned as successfully merged media or stored in the cache.
+    return sorted(
+        path for path in out_dir.glob("video.*")
+        if path.is_file() and re.fullmatch(r"video\.[a-zA-Z0-9]+", path.name)
+        and path.suffix.lower() not in {".part", ".ytdl", ".tmp", ".temp"}
+    )
+
+
 def fetch_public_video(ref: YouTubeRef, settings: Settings) -> ReelMedia:
     """Download a public YouTube video/Short; preserve Instalyzer proxy policy."""
     import yt_dlp  # lazy import; already a project dependency
@@ -116,14 +124,16 @@ def fetch_public_video(ref: YouTubeRef, settings: Settings) -> ReelMedia:
     meta_file = out_dir / "meta.json"
 
     with _lock_for(ref.video_id):
-        cached = sorted(path for path in out_dir.glob("video.*") if not path.name.endswith(".part")) if out_dir.is_dir() else []
+        cached = _completed_files(out_dir)
         if cached and meta_file.is_file():
             try:
                 metadata = json.loads(meta_file.read_text(encoding="utf-8"))
                 os.utime(out_dir, None)
                 return ReelMedia(cached[0], "youtube_public", metadata, ["Served from cache."])
             except (OSError, ValueError):
-                _discard(out_dir)
+                pass
+        # A failed/aborted previous download may have left incomplete streams.
+        _discard(out_dir)
 
         from .. import proxy_pool
 
@@ -146,7 +156,9 @@ def fetch_public_video(ref: YouTubeRef, settings: Settings) -> ReelMedia:
         out_dir.mkdir(parents=True, exist_ok=True)
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(ref.url, download=False)
+                # Obtain the raw formats and enforce duration before selecting
+                # or downloading them. process_ie_result performs selection once.
+                info = ydl.extract_info(ref.url, download=False, process=False)
                 if not info or info.get("_type") == "playlist":
                     raise ReelError("no_video", "The supplied YouTube URL did not resolve to a single video.", UPLOAD_HINT)
                 if not info.get("formats") and not info.get("url"):
@@ -165,15 +177,32 @@ def fetch_public_video(ref: YouTubeRef, settings: Settings) -> ReelMedia:
         except Exception as exc:
             _discard(out_dir)
             raw = _clean(str(exc))
+            if "requested format is not available" in raw.lower():
+                raise ReelError(
+                    "format_unavailable",
+                    f"YouTube did not expose a matching downloadable video/audio format: {raw}",
+                    "Check the server's yt-dlp warnings and run reel-mcp doctor to verify EJS/Deno. " + UPLOAD_HINT,
+                ) from None
+            if "sign in to confirm" in raw.lower():
+                raise ReelError(
+                    "access_restricted",
+                    "YouTube requires sign-in to confirm anonymous access; this provider does not use YouTube cookies or login sessions. " + raw,
+                    UPLOAD_HINT,
+                ) from None
             mapped = classify_fetch_failure(raw)
             if selected_proxy and proxy_pool.retryable(raw, mapped.code):
                 proxy_pool.failed(settings.data_dir, selected_proxy, "download_transport_failure")
             raise ReelError(mapped.code, f"YouTube retrieval failed: {raw or type(exc).__name__}", UPLOAD_HINT) from None
 
-        files = sorted(path for path in out_dir.glob("video.*") if not path.name.endswith(".part"))
+        files = _completed_files(out_dir)
         if not files:
             _discard(out_dir)
             raise ReelError("too_large", f"Video exceeds {settings.max_video_mb} MB or no media file was produced.", UPLOAD_HINT)
+        # max_filesize applies to individual downloads; also enforce the limit
+        # against the final merged file before caching it.
+        if files[0].stat().st_size > settings.max_video_mb * 1024 * 1024:
+            _discard(out_dir)
+            raise ReelError("too_large", f"Video exceeds {settings.max_video_mb} MB after merging.", UPLOAD_HINT)
 
         if selected_proxy:
             proxy_pool.succeeded(settings.data_dir, selected_proxy)

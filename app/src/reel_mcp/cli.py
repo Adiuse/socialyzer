@@ -7,6 +7,7 @@ import logging
 import shutil
 import sys
 from dataclasses import replace
+from importlib.metadata import PackageNotFoundError, version
 
 from . import __version__
 from .config import load_settings
@@ -46,9 +47,14 @@ def _doctor(args) -> int:
     try:
         import yt_dlp.version
 
-        line(True, "yt-dlp", yt_dlp.version.__version__ + " (keep updated: pip install -U yt-dlp)")
+        line(True, "yt-dlp", yt_dlp.version.__version__ + ' (keep updated: pip install -U "yt-dlp[default,deno]")')
     except ImportError:
         line(False, "yt-dlp", "not installed")
+    for dependency in ("yt-dlp-ejs", "deno"):
+        try:
+            line(True, dependency, version(dependency))
+        except PackageNotFoundError:
+            line(False, dependency, 'not installed (pip install -U "yt-dlp[default,deno]")')
     print(f"[--] public fetch: {'enabled' if settings.public_fetch else 'disabled'} (REEL_PUBLIC_FETCH)")
     print(f"[--] official Meta oEmbed: {'configured' if settings.meta_access_token else 'not configured'}")
     print(f"[--] transcription: {'faster-whisper ' + settings.whisper_model if transcribe.available() else 'not installed'}")

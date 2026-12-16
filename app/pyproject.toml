@@ -7,11 +7,11 @@ name = "reel-mcp"
 version = "0.1.0"
 description = "MCP server (Streamable HTTP) that lets Claude, ChatGPT and other MCP clients inspect and analyse public Instagram Reels."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "mcp>=2.3,<3",
-    "yt-dlp>=2026.3.0",
+    "yt-dlp[default,deno]>=2026.12.12",
     "numpy>=1.26",
     "httpx>=0.27",
     "uvicorn>=0.30",
