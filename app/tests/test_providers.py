@@ -25,6 +25,10 @@ def test_public_fetch_is_anonymous(settings, tmp_path):
     opts = instagram_public._ydl_options(settings, tmp_path)
     assert opts["cookiefile"] is None and opts["cookiesfrombrowser"] is None
     assert opts["usenetrc"] is False and opts["username"] is None and opts["password"] is None
+    assert opts["socket_timeout"] == 30
+    assert opts["retries"] == 2
+    assert opts["extractor_retries"] == 2
+    assert opts["fragment_retries"] == 2
 
 
 @pytest.mark.parametrize("message, expected", [
