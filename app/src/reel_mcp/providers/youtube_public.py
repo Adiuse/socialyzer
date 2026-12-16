@@ -45,9 +45,11 @@ def _ydl_options(settings: Settings, out_dir: Path) -> dict:
         "format_sort": ["res:1080"],
         "outtmpl": str(out_dir / "video.%(ext)s"),
         "max_filesize": settings.max_video_mb * 1024 * 1024,
-        "socket_timeout": 20,
+        # Proxy connections need enough time for YouTube's player/API requests.
+        # Keep bounded retries enabled for transient SOCKS5 transport failures.
+        "socket_timeout": 30,
         "retries": 2,
-        "extractor_retries": 1,
+        "extractor_retries": 2,
         "fragment_retries": 2,
         "cookiefile": None,
         "cookiesfrombrowser": None,
@@ -141,8 +143,7 @@ def fetch_public_video(ref: YouTubeRef, settings: Settings) -> ReelMedia:
         route = resolve_download_route(settings.data_dir)
         options = _ydl_options(settings, out_dir)
         if route.proxy is not None:
-            options.update(proxy=route.proxy, socket_timeout=12, retries=0,
-                           extractor_retries=0, fragment_retries=0, nocheckcertificate=False)
+            options.update(proxy=route.proxy, nocheckcertificate=False)
 
         out_dir.mkdir(parents=True, exist_ok=True)
         try:

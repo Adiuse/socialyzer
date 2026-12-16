@@ -52,8 +52,11 @@ def _ydl_options(settings: Settings, out_dir: Path) -> dict:
         "merge_output_format": "mp4",
         "outtmpl": str(out_dir / "video.%(ext)s"),
         "max_filesize": settings.max_video_mb * 1024 * 1024,
-        "socket_timeout": 20,
+        # Keep the proxy transport resilient to transient TLS/API timeouts.
+        "socket_timeout": 30,
         "retries": 2,
+        "extractor_retries": 2,
+        "fragment_retries": 2,
         # Explicitly anonymous: no cookies, no netrc, no credentials -> public reels only.
         "cookiefile": None,
         "cookiesfrombrowser": None,
@@ -110,10 +113,6 @@ def fetch_public_reel(ref: ReelRef, settings: Settings) -> ReelMedia:
         if route.proxy is not None:
             options.update(
                 proxy=route.proxy,
-                socket_timeout=12,
-                retries=0,
-                extractor_retries=0,
-                fragment_retries=0,
                 file_access_retries=0,
                 nocheckcertificate=False,
             )

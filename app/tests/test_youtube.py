@@ -207,6 +207,10 @@ def test_youtube_download_uses_the_selected_socks5_proxy(tmp_path, monkeypatch):
 
     media = youtube_public.fetch_public_video(parse_youtube_url("https://youtu.be/dQw4w9WgXcQ"), settings)
     assert observed["proxy"] == "socks5h://217.12.209.4:1080"
+    assert observed["socket_timeout"] == 30
+    assert observed["retries"] == 2
+    assert observed["extractor_retries"] == 2
+    assert observed["fragment_retries"] == 2
     assert observed["url"] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
     assert observed["download_flag"] is False and observed["process_flag"] is False
     assert media.source == "youtube_public"
