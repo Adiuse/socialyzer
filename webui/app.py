@@ -161,7 +161,7 @@ async def status(request):
     with LOCK:
         active=public_job(ACTIVE) if ACTIVE else None
         if active: active['elapsed_s']=round(time.monotonic()-ACTIVE['_start'],1)
-    return respond({'active':active,'max_duration_s':SETTINGS.max_duration_s,'max_upload_mb':min(SETTINGS.max_upload_mb,SETTINGS.max_video_mb),'whisper_model':SETTINGS.whisper_model,'device':SETTINGS.whisper_device,'proxy_rotation':proxy_pool.enabled(),'proxy':proxy_pool.status(SETTINGS.data_dir)})
+    return respond({'active':active,'max_duration_s':SETTINGS.max_duration_s,'max_upload_mb':min(SETTINGS.max_upload_mb,SETTINGS.max_video_mb),'whisper_model':SETTINGS.whisper_model,'device':SETTINGS.whisper_device,'proxy_rotation':proxy_pool.enabled(),'download_route':load_route_settings(SETTINGS.data_dir),'proxy':proxy_pool.status(SETTINGS.data_dir)})
 async def proxy_status(request):
     return respond(proxy_pool.status(SETTINGS.data_dir))
 
