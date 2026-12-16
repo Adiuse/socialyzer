@@ -260,10 +260,12 @@ async def instagram_request(request):
     try:
         if request.method=='POST':
             raw=bytearray()
+            body_limit=16384
             async for chunk in request.stream():
                 raw.extend(chunk)
-                if len(raw)>16384: return respond({'error':'Request too large'},413)
+                if len(raw)>body_limit: return respond({'error':'Request too large'},413)
             data=json.loads(raw or b'{}')
+            raw.clear()
             if not isinstance(data,dict): raise ValueError('Expected JSON object')
         else:
             data={}
@@ -284,10 +286,6 @@ async def instagram_request(request):
             result=await INSTAGRAM_BROWSER.status()
         elif operation=='browser-start' and request.method=='POST' and account_id is None and not data:
             result=await INSTAGRAM_BROWSER.start()
-        elif operation=='browser-finish' and request.method=='POST' and account_id is None and set(data)=={'token'}:
-            result=await INSTAGRAM_BROWSER.finish(data['token'])
-        elif operation=='browser-cancel' and request.method=='POST' and account_id is None and set(data)=={'token'}:
-            result=await INSTAGRAM_BROWSER.cancel(data['token'])
         elif account_id is None:
             return respond({'error':'Not found'},404)
         elif operation=='check' and request.method=='POST':

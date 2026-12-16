@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import json
 import pytest
 
-from reel_mcp.instagram_accounts import InstagramAccounts, metrics, cdn_url
+from reel_mcp.instagram_accounts import InstagramAccounts, metrics, cdn_url, parse_instagram_cookies
 from reel_mcp.errors import ReelError
 from reel_mcp.config import Settings
 from reel_mcp import proxy_pool
@@ -28,6 +28,66 @@ COOKIE_DATA = {"sessionid": "secret-cookie", "csrftoken": "fake-csrf", "ds_user_
 
 def connect(service):
     return service.import_browser_session(COOKIE_DATA, service.browser_login_route())
+
+
+def test_parse_manual_cookie_header():
+    raw = "Cookie: sessionid=secret-cookie; csrftoken=fake-csrf; ds_user_id=42; mid=example"
+    assert parse_instagram_cookies(raw) == {
+        "sessionid": "secret-cookie", "csrftoken": "fake-csrf",
+        "ds_user_id": "42", "mid": "example",
+    }
+
+
+def test_parse_chrome_json_cookie_export_filters_other_domains():
+    raw = json.dumps([
+        {"name": "sessionid", "value": "secret-cookie", "domain": ".instagram.com", "path": "/"},
+        {"name": "csrftoken", "value": "fake-csrf", "domain": ".instagram.com", "path": "/"},
+        {"name": "ds_user_id", "value": "42", "domain": "www.instagram.com", "path": "/"},
+        {"name": "c_user", "value": "facebook-cookie", "domain": ".facebook.com", "path": "/"},
+    ])
+    cookies = parse_instagram_cookies(raw)
+    assert cookies == {
+        "sessionid": "secret-cookie", "csrftoken": "fake-csrf", "ds_user_id": "42",
+    }
+    assert "c_user" not in cookies
+
+
+def test_parse_netscape_cookie_export():
+    raw = "\n".join([
+        "# Netscape HTTP Cookie File",
+        "#HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tsecret-cookie",
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tfake-csrf",
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tds_user_id\t42",
+        ".facebook.com\tTRUE\t/\tTRUE\t0\tc_user\tfacebook-cookie",
+    ])
+    assert parse_instagram_cookies(raw) == {
+        "sessionid": "secret-cookie", "csrftoken": "fake-csrf", "ds_user_id": "42",
+    }
+
+
+def test_parse_cookie_header_requires_instagram_session_cookies():
+    with pytest.raises(ReelError) as err:
+        parse_instagram_cookies("mid=example; ig_did=example")
+    assert err.value.code == "browser_not_logged_in"
+    with pytest.raises(ReelError) as err:
+        parse_instagram_cookies("not a cookie")
+    assert err.value.code == "browser_not_logged_in"
+    with pytest.raises(ReelError) as err:
+        parse_instagram_cookies("x" * 32769)
+    assert err.value.code == "invalid_cookie_format"
+
+
+def test_manual_cookie_import_verifies_and_persists_session(tmp_path, provider):
+    service = InstagramAccounts(tmp_path, provider)
+    result = service.import_cookie_text(
+        "sessionid=secret-cookie; csrftoken=fake-csrf"
+    )
+    assert result["id"] == "42"
+    assert result["status"] == "connected"
+    assert service.accounts()[0]["id"] == "42"
+    saved = json.loads((tmp_path / "42" / "account.json").read_text())
+    assert saved["session"]["sessionid"] == "secret-cookie"
+    assert "secret-cookie" not in json.dumps(service.accounts())
 
 
 def item(code, owner=42, video=True):
@@ -65,25 +125,34 @@ class Profile:
         return iter([item("saved1", owner=99), item("image1", owner=99, video=False)])
 
 
+class FakeCookieJar(dict):
+    def set(self, name, value, **kwargs):
+        self[name] = value
+
+
 class Loader:
     def __init__(self, **kwargs):
         assert kwargs["max_connection_attempts"] == 1
+        self.options = dict(kwargs)
         self.context = self
+        self._session = self
         self.username = None
-        self.cookies = {}
+        self.cookies = FakeCookieJar()
 
     def update_cookies(self, cookies):
-        self.cookies = dict(cookies)
+        self.cookies = FakeCookieJar(cookies)
 
     def test_login(self):
-        return "owner" if self.cookies.get("sessionid") == "secret-cookie" else None
+        self.username_at_test_login = self.username
+        valid_cookie_import = self.cookies.get("sessionid") == "secret-cookie"
+        valid_chrome_identity = getattr(self, "_reel_auth_mode", None) == "chrome" and self.cookies.get("ds_user_id") == "42"
+        return "owner" if valid_cookie_import or valid_chrome_identity else None
 
     def save_session(self):
         return dict(self.cookies)
 
     def load_session(self, username, session):
-        assert session["sessionid"] == "secret-cookie"
-        self.cookies = dict(session)
+        self.cookies = FakeCookieJar(session)
         self.username = username
 
 
@@ -92,6 +161,48 @@ def provider():
     return SimpleNamespace(Instaloader=Loader, Profile=Profile,
                            exceptions=SimpleNamespace(InvalidArgumentException=ValueError),
                            Post=SimpleNamespace(from_shortcode=lambda ctx, code: item(code, owner=99)))
+
+
+def test_new_loader_uses_web_api_without_mobile_iphone_support(tmp_path, provider):
+    loader = InstagramAccounts(tmp_path, provider)._new_loader()
+    assert loader.options["iphone_support"] is False
+
+
+class FakeBrowser:
+    def __init__(self, viewer_id="42"):
+        self.viewer_id_value = viewer_id
+        self.opened_profile = None
+
+    def open_instagram(self, profile_dir=None):
+        self.opened_profile = profile_dir
+        return {"connected": True, "page_url": "https://www.instagram.com/"}
+
+    def viewer_id(self):
+        return self.viewer_id_value
+
+
+def test_connect_chrome_uses_page_identity_without_exporting_cookies(tmp_path, provider, monkeypatch):
+    from reel_mcp import instagram_accounts
+    browser = FakeBrowser()
+    monkeypatch.setattr(instagram_accounts, "validate_attached_chrome_route", lambda route: None)
+    service = InstagramAccounts(tmp_path, provider, browser=browser)
+    result = service.connect_chrome(tmp_path / "Default")
+    assert result["id"] == "42"
+    assert result["status"] == "connected"
+    assert browser.opened_profile == tmp_path / "Default"
+    state = json.loads((tmp_path / "42" / "account.json").read_text())
+    assert state["auth_mode"] == "chrome"
+    assert state["session"] == {"ds_user_id": "42"}
+    assert "sessionid" not in json.dumps(state)
+    assert service.check("42")["status"] == "connected"
+
+
+def test_cookie_import_verifies_before_marking_context_logged_in(tmp_path, provider):
+    service = InstagramAccounts(tmp_path, provider)
+    result = connect(service)
+    loader = service.loaders[result["id"]]
+    assert loader.username_at_test_login is None
+    assert loader.username == "owner"
 
 
 def test_connect_persist_restore_disconnect(tmp_path, provider):
@@ -267,8 +378,9 @@ def test_webui_account_to_report_pipeline(tmp_path, provider, monkeypatch, clips
     webui = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(webui)
     webui.INSTAGRAM.provider = provider
-    from test_instagram_browser import fake_launcher
-    webui.INSTAGRAM_BROWSER.launcher = fake_launcher()
+    from reel_mcp import instagram_accounts
+    webui.INSTAGRAM.browser = FakeBrowser()
+    monkeypatch.setattr(instagram_accounts, "validate_attached_chrome_route", lambda route: None)
     base = "http://127.0.0.1:8767"
     headers = {"Origin": base, "X-Reel-UI": "1"}
     client = TestClient(webui.app, base_url=base)
@@ -284,14 +396,11 @@ def test_webui_account_to_report_pipeline(tmp_path, provider, monkeypatch, clips
         assert client.post("/api/instagram/browser-start", headers=headers, json={"password": "wrong"}).status_code == 404
         start = client.post("/api/instagram/browser-start", headers=headers, json={})
         assert start.status_code == 200, start.text
-        token = start.json()["token"]
-        assert client.get("/api/instagram/browser-status").json()["token"] == token
-        response = client.post("/api/instagram/browser-finish", headers=headers, json={"token": token})
-        assert response.status_code == 200, response.text
-        assert response.json()["id"] == "42"
-        assert client.get("/api/instagram/browser-status").json()["status"] == "idle"
+        assert start.json()["id"] == "42"
+        assert start.json()["status"] == "connected"
+        assert client.post("/api/instagram/browser-finish", headers=headers, json={"token": "unused"}).status_code == 404
         assert selected_account_proxy["reads"][-1] == webui.SETTINGS.data_dir
-        assert "secret-cookie" not in response.text
+        assert "secret-cookie" not in start.text
         response = client.post("/api/instagram/42/catalog?collection=saved", headers=headers,
                                json={"refresh": True})
         assert response.status_code == 200, response.text
@@ -337,6 +446,41 @@ def test_webui_account_to_report_pipeline(tmp_path, provider, monkeypatch, clips
         assert client.get("/api/jobs/" + jid).status_code == 200
     finally:
         webui.EXEC.shutdown(wait=True)
+        client.__exit__(None, None, None)
+
+
+def test_webui_connect_chrome_endpoint_replaces_cookie_import(tmp_path, provider, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from starlette.testclient import TestClient
+    from reel_mcp import instagram_accounts
+
+    monkeypatch.setenv("MCP_ROOT", str(tmp_path))
+    monkeypatch.setenv("REEL_DATA_DIR", str(tmp_path / "data"))
+    path = Path(__file__).resolve().parents[2] / "webui" / "app.py"
+    spec = importlib.util.spec_from_file_location("socialyzer_chrome_connect_test", path)
+    webui = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(webui)
+    webui.INSTAGRAM.provider = provider
+    webui.INSTAGRAM.browser = FakeBrowser()
+    monkeypatch.setattr(instagram_accounts, "validate_attached_chrome_route", lambda route: None)
+
+    base = "http://127.0.0.1:8767"
+    headers = {"Origin": base, "X-Reel-UI": "1"}
+    client = TestClient(webui.app, base_url=base)
+    client.__enter__()
+    try:
+        assert client.post("/api/instagram/cookie-import", headers=headers,
+                           json={"cookies": "sessionid=secret; csrftoken=secret"}).status_code == 404
+        response = client.post("/api/instagram/browser-start", headers=headers, json={})
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == "42"
+        assert response.json()["status"] == "connected"
+        saved = json.loads((tmp_path / "data" / "instagram_accounts" / "42" / "account.json").read_text())
+        assert saved["auth_mode"] == "chrome"
+        assert saved["session"] == {"ds_user_id": "42"}
+        assert "secret-cookie" not in response.text
+    finally:
         client.__exit__(None, None, None)
 
 

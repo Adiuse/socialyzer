@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from .errors import ReelError
 from .instagram_transport import InstagramCDNSession, install_instaloader_transport
 from .instagram_proxy import instagram_proxy_route, resolve_route
+from .instagram_browser import manager as browser_manager, validate_attached_chrome_route
 from .providers.base import ReelMedia
 
 ACCOUNT = re.compile(r"[0-9]{1,24}")
@@ -50,6 +51,98 @@ def private_json(path, value):
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
+
+
+COOKIE_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+COOKIE_MAX_BYTES = 32768
+COOKIE_MAX_COUNT = 128
+
+
+def _instagram_cookie_domain(value):
+    if not isinstance(value, str):
+        return False
+    domain = value.strip().lower().lstrip(".")
+    return domain == "instagram.com" or domain.endswith(".instagram.com")
+
+
+def parse_instagram_cookies(raw):
+    """Parse a user-supplied Instagram Cookie header, JSON export, or Netscape file."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ReelError("invalid_cookie_format", "Paste an Instagram Cookie header or cookie export.")
+    try:
+        raw_size = len(raw.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ReelError("invalid_cookie_format", "The cookie data contains invalid characters.") from None
+    if raw_size > COOKIE_MAX_BYTES:
+        raise ReelError("invalid_cookie_format", "The cookie data is too large (maximum 32 KiB).")
+
+    text = raw.strip()
+    cookies = {}
+    priorities = {}
+
+    def add(name, value, priority=0):
+        if not isinstance(name, str) or not COOKIE_NAME.fullmatch(name):
+            return
+        if not isinstance(value, str) or not value or len(value) > 8192 or not value.isascii():
+            return
+        if any(char.isspace() or char in '",;\\\\' for char in value):
+            return
+        if name not in cookies or priority >= priorities[name]:
+            cookies[name] = value
+            priorities[name] = priority
+        if len(cookies) > COOKIE_MAX_COUNT:
+            raise ReelError("invalid_cookie_format", "The cookie export contains too many entries.")
+
+    if text.startswith("{") or text.startswith("["):
+        try:
+            exported = json.loads(text)
+        except (ValueError, TypeError):
+            raise ReelError("invalid_cookie_format", "The JSON cookie export is invalid.") from None
+        if isinstance(exported, list):
+            entries = exported
+        elif isinstance(exported, dict) and isinstance(exported.get("cookies"), list):
+            entries = exported["cookies"]
+        elif isinstance(exported, dict) and isinstance(exported.get("cookies"), dict):
+            entries = [{"name": name, "value": value, "domain": "instagram.com"}
+                       for name, value in exported["cookies"].items()]
+        elif isinstance(exported, dict):
+            entries = [{"name": name, "value": value, "domain": "instagram.com"}
+                       for name, value in exported.items()
+                       if name not in ("url", "domain", "path", "storeId")]
+        else:
+            raise ReelError("invalid_cookie_format", "The JSON cookie export must be an object or array.")
+        for entry in entries:
+            if not isinstance(entry, dict) or not _instagram_cookie_domain(entry.get("domain", "")):
+                continue
+            add(entry.get("name"), entry.get("value"),
+                1 if entry.get("path", "/") == "/" else 0)
+    elif (text.startswith("# Netscape HTTP Cookie File")
+          or any(line.count("\t") >= 6 for line in text.splitlines())):
+        for line in text.splitlines():
+            if not line.strip() or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+                continue
+            fields = line.split("\t")
+            if len(fields) != 7:
+                continue
+            domain = fields[0]
+            if domain.startswith("#HttpOnly_"):
+                domain = domain[len("#HttpOnly_"):]
+            if not _instagram_cookie_domain(domain):
+                continue
+            add(fields[5], fields[6], 1 if fields[2] == "/" else 0)
+    else:
+        header = re.sub(r"(?im)^\s*cookie\s*:\s*", "", text)
+        for pair in re.split(r"[;\r\n]+", header):
+            name, separator, value = pair.strip().partition("=")
+            if separator:
+                add(name.strip(), value.strip())
+
+    if not cookies.get("sessionid") or not cookies.get("csrftoken"):
+        raise ReelError("browser_not_logged_in",
+                        "The pasted data must include Instagram's sessionid and csrftoken cookies.")
+    if cookies.get("ds_user_id") and not ACCOUNT.fullmatch(cookies["ds_user_id"]):
+        raise ReelError("invalid_cookie_format", "The Instagram ds_user_id cookie is invalid.")
+    return cookies
 
 
 def cdn_url(url):
@@ -163,12 +256,13 @@ def metrics(items, followers):
 
 
 class InstagramAccounts:
-    def __init__(self, directory, provider=None, *, proxy_data_dir=None):
+    def __init__(self, directory, provider=None, *, proxy_data_dir=None, browser=None):
         self.root = Path(directory)
         self.proxy_data_dir = Path(proxy_data_dir) if proxy_data_dir is not None else self.root.parent
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.root.chmod(0o700)
         self.provider = provider
+        self.browser = browser or browser_manager()
         self.lock = RLock()
         self.loaders = {}
         self.iterators = {}
@@ -185,8 +279,18 @@ class InstagramAccounts:
     def _new_loader(self):
         provider = self._provider()
         install_instaloader_transport(provider)
-        return provider.Instaloader(quiet=True, max_connection_attempts=1,
-                                   request_timeout=30, fatal_status_codes=[401, 403, 429])
+        options = {
+            "quiet": True,
+            "max_connection_attempts": 1,
+            "request_timeout": 30,
+            "fatal_status_codes": [401, 403, 429],
+            # All authenticated API calls stay on Instagram's web surface in
+            # the signed-in Chrome page; do not invoke Instaloader's mobile API.
+            "iphone_support": False,
+        }
+        # InstagramSession ignores this header and executes requests in Chrome,
+        # so Chrome's real User-Agent and browser headers are used.
+        return provider.Instaloader(**options)
 
     def _cooldown(self):
         try:
@@ -275,9 +379,37 @@ class InstagramAccounts:
         if not checking and state["status"] != "connected":
             raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
         account_id = state["profile"]["id"]
+        if state.get("auth_mode") == "chrome":
+            validate_attached_chrome_route(resolve_route(self.proxy_data_dir))
+            # Re-read the current viewer identity from the attached browser for
+            # every account operation. Never trust a stale Python-side marker
+            # after the user switches accounts in Chrome.
+            current_id = self.browser.viewer_id()
+            if current_id != account_id:
+                raise ReelError(
+                    "session_unverified",
+                    "The selected Chrome profile is signed into a different Instagram account. Reconnect the intended account.",
+                )
+            if account_id not in self.loaders:
+                loader = self._new_loader()
+                loader.context._session.cookies.set("ds_user_id", account_id)
+                loader.context._session.cookies.set("sessionid", f"chrome:{account_id}")
+                loader.context.username = state["profile"]["username"]
+                loader._reel_auth_mode = "chrome"
+                self.loaders[account_id] = loader
+            loader = self.loaders[account_id]
+            loader.context._session.cookies.set("ds_user_id", account_id)
+            loader.context._session.cookies.set("sessionid", f"chrome:{account_id}")
+            cache = getattr(loader.context, "_web_api_tokens_cache", None)
+            if isinstance(cache, dict):
+                cache.clear()
+            return loader
+
         if account_id not in self.loaders:
             loader = self._new_loader()
+            # Legacy locally imported sessions remain readable for migration.
             self._call(lambda: loader.load_session(state["profile"]["username"], state["session"]))
+            loader._reel_auth_mode = "cookie"
             self.loaders[account_id] = loader
         return self.loaders[account_id]
 
@@ -293,8 +425,8 @@ class InstagramAccounts:
         if not actual or (username is not None and actual.casefold() != username.casefold()):
             raise ReelError("session_unverified", "Instagram session could not be verified. Reconnect if necessary.")
         if username is None:
-            # After verifying the imported cookie identity, construct the
-            # regular authenticated Session (including its CSRF header).
+            # After verifying the Chrome-backed identity, set Instaloader's
+            # username marker. The real browser cookies remain inside Chrome.
             self._call(lambda: loader.load_session(actual, loader.save_session()))
         profile = self._call(lambda: self._provider().Profile.from_username(loader.context, actual))
         if profile.username.casefold() != actual.casefold():
@@ -323,7 +455,10 @@ class InstagramAccounts:
                 raise
             state = {"catalogs": {}, "history": []}
         self._record_profile(state, profile)
-        state["session"] = self._call(loader.save_session)
+        state["auth_mode"] = getattr(loader, "_reel_auth_mode", "cookie")
+        saved_session = self._call(loader.save_session)
+        state["session"] = ({"ds_user_id": account_id}
+                            if state["auth_mode"] == "chrome" else saved_session)
         self._write(state)
         self._invalidate(account_id)
         self.loaders[account_id] = loader
@@ -339,23 +474,52 @@ class InstagramAccounts:
         with self.lock:
             self._pause()
 
+    def import_cookie_text(self, raw):
+        """Import a manually exported Instagram cookie set through the selected route."""
+        cookies = parse_instagram_cookies(raw)
+        expected_proxy = self.browser_login_route()
+        return self.import_browser_session(cookies, expected_proxy)
+
     def import_browser_session(self, cookies, expected_proxy):
-        """Accept cookies only from the isolated, explicitly authorized login window."""
+        """Verify and persist an explicitly user-supplied Instagram cookie set."""
         if (not isinstance(cookies, dict) or not all(isinstance(k, str) and isinstance(v, str)
                 for k, v in cookies.items()) or not cookies.get("sessionid")
-                or not cookies.get("csrftoken") or not ACCOUNT.fullmatch(cookies.get("ds_user_id", ""))):
-            raise ReelError("browser_not_logged_in", "Sign in to Instagram in the opened browser, then finish the connection.")
+                or not cookies.get("csrftoken")
+                or (cookies.get("ds_user_id") and not ACCOUNT.fullmatch(cookies["ds_user_id"]))):
+            raise ReelError("browser_not_logged_in", "The supplied data does not contain a valid Instagram session.")
         with self.lock, self._network_route() as route:
             if route != expected_proxy:
-                raise ReelError("proxy_changed", "The selected proxy changed. Start a new browser connection.")
+                raise ReelError("proxy_changed", "The selected proxy changed. Import the cookies again.")
             loader = self._new_loader()
-            # This is the same cookie import flow used by Instaloader's browser
-            # import command. No password, OTP or browser profile is read.
+            # Cookie values stay in memory until Instaloader verifies the identity;
+            # only the resulting local session is persisted with private file permissions.
             self._call(lambda: loader.context.update_cookies(cookies))
+            # Match Instaloader 4.16.1's documented browser-cookie import flow:
+            # test_login() must run against the cookie-updated anonymous context.
+            # Only mark the context authenticated after Instagram returns the
+            # actual username; _verified_profile then reloads the verified session.
             profile = self._verified_profile(loader)
-            if profile["id"] != cookies["ds_user_id"]:
+            expected_id = cookies.get("ds_user_id")
+            if expected_id and profile["id"] != expected_id:
                 raise ReelError("session_unverified", "Instagram returned a different account identity.")
             loader.context.username = profile["username"]
+            return self._store_profile(loader, profile)
+
+    def connect_chrome(self, profile_dir=None):
+        """Connect the signed-in account in the user's existing Chrome profile."""
+        with self.lock, self._network_route() as route:
+            validate_attached_chrome_route(route)
+            self.browser.open_instagram(profile_dir)
+            viewer_id = self.browser.viewer_id()
+            loader = self._new_loader()
+            # Instaloader needs the viewer ID to run its web GraphQL identity
+            # check. This ID comes from Instagram's page bootstrap, not a cookie.
+            loader.context._session.cookies.set("ds_user_id", viewer_id)
+            loader.context._session.cookies.set("sessionid", f"chrome:{viewer_id}")
+            loader._reel_auth_mode = "chrome"
+            profile = self._verified_profile(loader)
+            if profile["id"] != viewer_id:
+                raise ReelError("session_unverified", "The Chrome Instagram identity did not match the verified profile.")
             return self._store_profile(loader, profile)
 
     def _public_account(self, state):
@@ -376,13 +540,14 @@ class InstagramAccounts:
                 if profile["id"] != account_id:
                     raise ReelError("session_unverified", "Session identity does not match the connected account.")
             except ReelError as exc:
-                if exc.code not in ("rate_limited", "instagram_unavailable", "proxy_required", "proxy_connection_failed"):
+                if exc.code not in ("rate_limited", "instagram_unavailable", "proxy_required", "proxy_connection_failed", "chrome_route_unsupported"):
                     state["status"] = "unverified"
                     state["checked_at"] = utc_now()
                     self._write(state)
                     self._invalidate(account_id)
                 raise
             self._record_profile(state, profile)
+            state["auth_mode"] = getattr(loader, "_reel_auth_mode", state.get("auth_mode", "cookie"))
             state["session"] = self._call(loader.save_session)
             self._write(state)
             return self._public_account(state)
@@ -491,6 +656,7 @@ class InstagramAccounts:
                     cursor = None
             state["catalogs"][collection] = {"items": list(items.values()), "complete": complete,
                                              "fetched_at": utc_now(), "cursor": cursor}
+            state["auth_mode"] = getattr(loader, "_reel_auth_mode", state.get("auth_mode", "cookie"))
             state["session"] = loader.save_session()
             self._write(state)
         try:
@@ -517,7 +683,9 @@ class InstagramAccounts:
             if not item["is_video"]:
                 raise ReelError("not_video", "Only standalone videos can use the current video analyzer.")
             self._cooldown()
-            resolve_route(self.proxy_data_dir)
+            route = resolve_route(self.proxy_data_dir)
+            if state.get("auth_mode") == "chrome":
+                validate_attached_chrome_route(route)
             return public_fields(item)
 
     def _post(self, state, item):
@@ -526,6 +694,74 @@ class InstagramAccounts:
         if post.shortcode != item["shortcode"] or str(post.owner_id) != item["owner_id"]:
             raise ReelError("content_mismatch", "Instagram returned different content.")
         return post
+
+    def _web_comments(self, post):
+        """Use the web GraphQL comments connection; never fall back to i.instagram.com."""
+        from datetime import datetime
+        from instaloader.nodeiterator import NodeIterator
+        from instaloader.structures import PostComment, PostCommentAnswer
+
+        provider = self._provider()
+        if getattr(provider, "instaloadercontext", None) is None:
+            # Offline fake providers keep their own comment iterator.
+            return post.get_comments()
+
+        context = post._context
+        if not context.is_logged_in:
+            raise ReelError("session_unverified", "The Chrome Instagram session is not authenticated.")
+        if post.comments == 0:
+            return []
+
+        def answer(node):
+            return PostCommentAnswer(
+                id=int(node["id"]),
+                created_at_utc=datetime.utcfromtimestamp(node["created_at"]),
+                text=node["text"],
+                owner=provider.Profile(context, node["owner"]),
+                likes_count=node.get("edge_liked_by", {}).get("count", 0),
+            )
+
+        def answers(node):
+            if "edge_threaded_comments" not in node:
+                return
+            edge = node["edge_threaded_comments"]
+            if edge.get("count", 0) == 0:
+                return
+            children = edge.get("edges", [])
+            if edge["count"] == len(children):
+                yield from (answer(item["node"]) for item in children)
+                return
+            yield from NodeIterator(
+                context,
+                "51fdd02b67508306ad4484ff574a0b62",
+                lambda data: data["data"]["comment"]["edge_threaded_comments"],
+                answer,
+                {"comment_id": node["id"]},
+                f"https://www.instagram.com/p/{post.shortcode}/",
+            )
+
+        def comment(node):
+            return PostComment(context=context, node=node, answers=answers(node), post=post)
+
+        try:
+            edges = post._field("edge_media_to_parent_comment", "edges")
+        except KeyError:
+            edges = post._field("edge_media_to_comment", "edges")
+        answer_count = sum(
+            item["node"].get("edge_threaded_comments", {}).get("count", 0)
+            for item in edges
+        )
+        if post.comments == len(edges) + answer_count:
+            return [comment(item["node"]) for item in edges]
+
+        return NodeIterator(
+            context,
+            "97b41c52301f77ce508f55e66d17620e",
+            lambda data: data["data"]["shortcode_media"]["edge_media_to_parent_comment"],
+            comment,
+            {"shortcode": post.shortcode},
+            f"https://www.instagram.com/p/{post.shortcode}/",
+        )
 
     def comments(self, account_id, collection, shortcode, refresh=False):
         with self.lock, self._network_route():
@@ -536,7 +772,7 @@ class InstagramAccounts:
                 raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
             if refresh or key not in self.iterators:
                 post = self._post(state, item)
-                self.iterators[key] = self._account_call(state, lambda: iter(post.get_comments()))
+                self.iterators[key] = self._account_call(state, lambda: iter(self._web_comments(post)))
             self._cooldown()
             results = []
             complete = False
@@ -571,7 +807,9 @@ class InstagramAccounts:
             if state["status"] != "connected":
                 raise ReelError("session_unverified", "Check or reconnect the Instagram account first.")
             try:
-                with self._network_route():
+                with self._network_route() as route:
+                    if state.get("auth_mode") == "chrome":
+                        validate_attached_chrome_route(route)
                     self._call(lambda: download_cdn(item.get("_thumbnail"), raw, 6 * 1024 * 1024))
             except ReelError as exc:
                 # A signed CDN URL can expire. Do not retry denied/rate-limited requests;
