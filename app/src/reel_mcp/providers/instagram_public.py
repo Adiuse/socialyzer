@@ -16,6 +16,7 @@ from pathlib import Path
 
 from ..config import Settings
 from ..errors import UPLOAD_HINT, ReelError, classify_fetch_failure
+from ..instagram_proxy import resolve_download_route
 from ..urls import ReelRef
 from .base import ReelMedia, purge_older_than
 
@@ -88,7 +89,7 @@ def _lock_for(code: str) -> threading.Lock:
 
 
 def fetch_public_reel(ref: ReelRef, settings: Settings) -> ReelMedia:
-    """Download a public reel; when enabled, use lazy SOCKS5/TCP selection."""
+    """Download a public reel over the saved V2Ray or existing public route."""
     import yt_dlp  # imported lazily: heavy module
 
     purge_older_than(settings.cache_dir, settings.cache_ttl_s)
@@ -104,26 +105,11 @@ def fetch_public_reel(ref: ReelRef, settings: Settings) -> ReelMedia:
 
         from .. import proxy_pool
 
-        use_pool = proxy_pool.enabled()
-        selected_proxy: str | None = None
-
-        if use_pool:
-            # Use the exact proxy already selected in the Web UI. If none exists,
-            # run the same four-worker/20-candidate selector once, then use its winner.
-            selected_proxy = proxy_pool.selected_proxy(settings.data_dir)
-            if not selected_proxy:
-                selection = proxy_pool.select_next(settings.data_dir)
-                selected_proxy = selection.get("proxy")
-                if not selected_proxy:
-                    raise ReelError(
-                        "network_error",
-                        selection.get("message", "No SOCKS5 proxy completed a verified HTTPS probe."),
-                        UPLOAD_HINT,
-                    )
-
-            options = _ydl_options(settings, out_dir)
+        route = resolve_download_route(settings.data_dir)
+        options = _ydl_options(settings, out_dir)
+        if route.proxy is not None:
             options.update(
-                proxy=proxy_pool.proxy_url(selected_proxy),
+                proxy=route.proxy,
                 socket_timeout=12,
                 retries=0,
                 extractor_retries=0,
@@ -131,66 +117,44 @@ def fetch_public_reel(ref: ReelRef, settings: Settings) -> ReelMedia:
                 file_access_retries=0,
                 nocheckcertificate=False,
             )
-            out_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                # No proxy rotation occurs inside the Instagram request. The
-                # selected endpoint handles metadata and the complete download.
-                with yt_dlp.YoutubeDL(options) as ydl:
-                    info = ydl.extract_info(ref.url, download=False)
-                    if info.get("_type") == "playlist":
-                        info = next((e for e in info.get("entries") or [] if e and e.get("formats")), None)
-                        if info is None:
-                            raise ReelError("no_video", "This post has no video (photo or carousel of images).")
-                    if not info.get("formats") and not info.get("url"):
-                        raise ReelError("no_video", "This post has no downloadable video.", UPLOAD_HINT)
-                    duration = info.get("duration") or 0
-                    if duration > settings.max_duration_s:
-                        raise ReelError("too_long", f"Video is {duration:.0f}s; the limit is "
-                                        f"{settings.max_duration_s}s (REEL_MAX_DURATION_S).")
-                    info = ydl.process_ie_result(info, download=True)
-            except ReelError:
-                _discard(out_dir)
-                raise
-            except Exception as exc:
-                _discard(out_dir)
-                raw = _clean(str(exc))
-                error = classify_fetch_failure(raw)
-                # 429 and service denials never invalidate or rotate the proxy.
-                # Transport failures mark it unhealthy, but the next proxy is
-                # selected only after an explicit Next Proxy action.
-                if proxy_pool.retryable(raw, error.code):
-                    proxy_pool.failed(settings.data_dir, selected_proxy, "download_transport_failure")
-                raise error from None
-        else:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                with yt_dlp.YoutubeDL(_ydl_options(settings, out_dir)) as ydl:
-                    info = ydl.extract_info(ref.url, download=False)
-                    if info.get("_type") == "playlist":
-                        info = next((e for e in info.get("entries") or [] if e and e.get("formats")), None)
-                        if info is None:
-                            raise ReelError("no_video", "This post has no video (photo or carousel of images).")
-                    if not info.get("formats") and not info.get("url"):
-                        raise ReelError("no_video", "This post has no downloadable video.", UPLOAD_HINT)
-                    duration = info.get("duration") or 0
-                    if duration > settings.max_duration_s:
-                        raise ReelError("too_long", f"Video is {duration:.0f}s; the limit is "
-                                        f"{settings.max_duration_s}s (REEL_MAX_DURATION_S).")
-                    info = ydl.process_ie_result(info, download=True)
-            except ReelError:
-                _discard(out_dir)
-                raise
-            except Exception as exc:
-                _discard(out_dir)
-                raise classify_fetch_failure(_clean(str(exc))) from None
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            # Keep metadata extraction and the complete media download on the
+            # same route, even if the user changes route settings meanwhile.
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(ref.url, download=False)
+                if info.get("_type") == "playlist":
+                    info = next((e for e in info.get("entries") or [] if e and e.get("formats")), None)
+                    if info is None:
+                        raise ReelError("no_video", "This post has no video (photo or carousel of images).")
+                if not info.get("formats") and not info.get("url"):
+                    raise ReelError("no_video", "This post has no downloadable video.", UPLOAD_HINT)
+                duration = info.get("duration") or 0
+                if duration > settings.max_duration_s:
+                    raise ReelError("too_long", f"Video is {duration:.0f}s; the limit is "
+                                    f"{settings.max_duration_s}s (REEL_MAX_DURATION_S).")
+                info = ydl.process_ie_result(info, download=True)
+        except ReelError:
+            _discard(out_dir)
+            raise
+        except Exception as exc:
+            _discard(out_dir)
+            raw = _clean(str(exc))
+            error = classify_fetch_failure(raw)
+            # Only a public pool transport failure affects pool health. A
+            # failed system route never triggers pool selection or direct fallback.
+            if route.pool_endpoint and proxy_pool.retryable(raw, error.code):
+                proxy_pool.failed(settings.data_dir, route.pool_endpoint, "download_transport_failure")
+            raise error from None
 
         files = sorted(p for p in out_dir.glob("video.*") if not p.name.endswith(".part"))
         if not files:
             _discard(out_dir)
             raise ReelError("too_large", f"Video exceeds {settings.max_video_mb} MB (REEL_MAX_VIDEO_MB).")
 
-        if selected_proxy is not None:
-            proxy_pool.succeeded(settings.data_dir, selected_proxy)
+        if route.pool_endpoint:
+            proxy_pool.succeeded(settings.data_dir, route.pool_endpoint)
 
         metadata = _normalise(info, ref)
         metadata["fetched_at"] = int(time.time())

@@ -1,8 +1,8 @@
 """Anonymous retrieval of public YouTube videos and Shorts via yt-dlp.
 
-No cookies, browser profiles, credentials, or login sessions are used. When
-SOCKS5 rotation is enabled, this provider uses the exact proxy selected in the
-Instalyzer UI and does not rotate during an individual download.
+No cookies, browser profiles, credentials, or login sessions are used. The
+provider pins the saved System V2Ray route or the selected public SOCKS5 proxy
+for the entire download, without rotating or falling back to a direct route.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from pathlib import Path
 
 from ..config import Settings
 from ..errors import UPLOAD_HINT, ReelError, classify_fetch_failure
+from ..instagram_proxy import resolve_download_route
 from ..urls import YouTubeRef
 from .base import ReelMedia, purge_older_than
 
@@ -137,21 +138,11 @@ def fetch_public_video(ref: YouTubeRef, settings: Settings) -> ReelMedia:
 
         from .. import proxy_pool
 
-        selected_proxy: str | None = None
+        route = resolve_download_route(settings.data_dir)
         options = _ydl_options(settings, out_dir)
-        if proxy_pool.enabled():
-            selected_proxy = proxy_pool.selected_proxy(settings.data_dir)
-            if not selected_proxy:
-                selection = proxy_pool.select_next(settings.data_dir)
-                selected_proxy = selection.get("proxy")
-                if not selected_proxy:
-                    raise ReelError(
-                        "network_error",
-                        selection.get("message", "No SOCKS5 proxy completed a verified HTTPS probe."),
-                        UPLOAD_HINT,
-                    )
-            options["proxy"] = proxy_pool.proxy_url(selected_proxy)
-            options.update(socket_timeout=12, retries=0, extractor_retries=0, fragment_retries=0)
+        if route.proxy is not None:
+            options.update(proxy=route.proxy, socket_timeout=12, retries=0,
+                           extractor_retries=0, fragment_retries=0, nocheckcertificate=False)
 
         out_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -190,8 +181,8 @@ def fetch_public_video(ref: YouTubeRef, settings: Settings) -> ReelMedia:
                     UPLOAD_HINT,
                 ) from None
             mapped = classify_fetch_failure(raw)
-            if selected_proxy and proxy_pool.retryable(raw, mapped.code):
-                proxy_pool.failed(settings.data_dir, selected_proxy, "download_transport_failure")
+            if route.pool_endpoint and proxy_pool.retryable(raw, mapped.code):
+                proxy_pool.failed(settings.data_dir, route.pool_endpoint, "download_transport_failure")
             raise ReelError(mapped.code, f"YouTube retrieval failed: {raw or type(exc).__name__}", UPLOAD_HINT) from None
 
         files = _completed_files(out_dir)
@@ -204,8 +195,8 @@ def fetch_public_video(ref: YouTubeRef, settings: Settings) -> ReelMedia:
             _discard(out_dir)
             raise ReelError("too_large", f"Video exceeds {settings.max_video_mb} MB after merging.", UPLOAD_HINT)
 
-        if selected_proxy:
-            proxy_pool.succeeded(settings.data_dir, selected_proxy)
+        if route.pool_endpoint:
+            proxy_pool.succeeded(settings.data_dir, route.pool_endpoint)
         metadata = _normalise(info, ref)
         metadata["fetched_at"] = int(time.time())
         meta_file.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")

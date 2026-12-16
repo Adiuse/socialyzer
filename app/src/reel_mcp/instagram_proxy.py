@@ -1,8 +1,9 @@
-"""Explicit Instagram routing: verified public SOCKS5 or the local V2Ray SOCKS inbound.
+"""Shared local routing: verified public SOCKS5 or the local V2Ray SOCKS inbound.
 
 The system route is deliberately loopback-only. It does not depend on OS proxy
-inheritance or TUN mode: Chromium and Instaloader connect to the local V2Ray
-SOCKS5/Mixed listener explicitly.
+inheritance or TUN mode: public video downloads and Instagram's cookie-free CDN
+requests connect to the local V2Ray SOCKS5/Mixed listener explicitly. Attached
+Chrome continues to use its own configured network route.
 """
 from __future__ import annotations
 
@@ -10,11 +11,11 @@ import json
 import os
 import socket
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import proxy_pool
-from .errors import ReelError
-from .instagram_transport import proxy_route
+from .errors import UPLOAD_HINT, ReelError
 
 DEFAULT_SYSTEM_PROXY_PORT = 10808
 _VALID_MODES = {"public", "system"}
@@ -93,18 +94,21 @@ def route_status(data_dir: Path) -> dict:
     }
 
 
+def _system_route(port: int) -> str:
+    if not system_v2ray_available(port):
+        raise ReelError(
+            "system_proxy_unavailable",
+            f"V2Ray SOCKS5/Mixed listener is not available at 127.0.0.1:{port}. "
+            "Start V2Ray and verify its local inbound port.",
+        )
+    return f"socks5h://127.0.0.1:{port}"
+
+
 def resolve_route(data_dir: Path) -> str:
     """Resolve the currently selected route, failing closed when unavailable."""
     settings = load_route_settings(data_dir)
     if settings["mode"] == "system":
-        port = settings["system_port"]
-        if not system_v2ray_available(port):
-            raise ReelError(
-                "system_proxy_unavailable",
-                f"V2Ray SOCKS5/Mixed listener is not available at 127.0.0.1:{port}. "
-                "Start V2Ray and verify its local inbound port.",
-            )
-        return f"socks5h://127.0.0.1:{port}"
+        return _system_route(settings["system_port"])
 
     endpoint = proxy_pool.selected_proxy(data_dir)
     if not endpoint:
@@ -115,9 +119,44 @@ def resolve_route(data_dir: Path) -> str:
     return proxy_pool.proxy_url(endpoint)
 
 
+@dataclass(frozen=True)
+class DownloadRoute:
+    proxy: str | None = None
+    # Only public pool endpoints may be passed to pool health bookkeeping.
+    pool_endpoint: str | None = None
+
+
+def resolve_download_route(data_dir: Path) -> DownloadRoute:
+    """Pin one route for an anonymous Instagram or YouTube download.
+
+    System V2Ray takes precedence over REEL_PROXY_ROTATION; its failure must
+    never trigger public pool selection or a direct/environment-proxy request.
+    In public mode retain the original pool-enabled/lazy-selection behavior.
+    """
+    settings = load_route_settings(data_dir)
+    if settings["mode"] == "system":
+        return DownloadRoute(proxy=_system_route(settings["system_port"]))
+    if not proxy_pool.enabled():
+        return DownloadRoute()
+
+    endpoint = proxy_pool.selected_proxy(data_dir)
+    if not endpoint:
+        selection = proxy_pool.select_next(data_dir)
+        endpoint = selection.get("proxy")
+        if not endpoint:
+            raise ReelError(
+                "network_error",
+                selection.get("message", "No SOCKS5 proxy completed a verified HTTPS probe."),
+                UPLOAD_HINT,
+            )
+    return DownloadRoute(proxy=proxy_pool.proxy_url(endpoint), pool_endpoint=endpoint)
+
+
 @contextmanager
 def instagram_proxy_route(data_dir: Path):
     """Pin the selected Instagram route for one complete network operation."""
+    from .instagram_transport import proxy_route
+
     route = resolve_route(data_dir)
     with proxy_route(route):
         yield route

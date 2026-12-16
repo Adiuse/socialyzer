@@ -303,6 +303,15 @@ local V2Ray SOCKS5/Mixed listener (default `127.0.0.1:10808`). Public SOCKS5 sel
 Next Proxy are not applied to an attached Chrome session. Cookie-free CDN media downloads
 continue to use the selected SOCKS5 route. HTTPS certificate verification stays enabled.
 
+The saved **System V2Ray** route also applies to the anonymous Instagram and YouTube/Shorts
+yt-dlp downloaders, independently of `REEL_PROXY_ROTATION`. Both metadata extraction and
+media download use `socks5h://127.0.0.1:<port>` (including proxy-side DNS); no TUN mode,
+system-wide proxy environment variables or YouTube cookies are required. If the local
+SOCKS5 listener is unavailable, the request fails with `system_proxy_unavailable` instead
+of attempting a direct connection or selecting another proxy. Existing cached media does
+not require a network request. In Public SOCKS5 mode, the existing behavior is preserved:
+use the pool when rotation is enabled, otherwise use yt-dlp's default/environment routing.
+
 ### Account data and tests
 
 Account metadata, profile snapshots, fetched catalogs and pagination cursors are stored locally

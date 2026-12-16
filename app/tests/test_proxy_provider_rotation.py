@@ -1,3 +1,4 @@
+import json
 import sys
 import types
 from pathlib import Path
@@ -6,10 +7,16 @@ import pytest
 
 from reel_mcp.config import Settings
 from reel_mcp.errors import ReelError
-from reel_mcp.providers import instagram_public
-from reel_mcp.urls import parse_reel_url
+from reel_mcp import instagram_proxy, proxy_pool
+from reel_mcp.providers import instagram_public, youtube_public
+from reel_mcp.urls import parse_reel_url, parse_youtube_url
 
 REF = parse_reel_url("https://www.instagram.com/reel/CDUMkliABpa/")
+YOUTUBE_REF = parse_youtube_url("https://www.youtube.com/watch?v=94oL8lXIYlw")
+PROVIDERS = [
+    (instagram_public.fetch_public_reel, REF),
+    (youtube_public.fetch_public_video, YOUTUBE_REF),
+]
 
 
 class FakeYDL:
@@ -20,7 +27,7 @@ class FakeYDL:
         self.__class__.instances.append(self)
     def __enter__(self): return self
     def __exit__(self, *args): return None
-    def extract_info(self, url, download):
+    def extract_info(self, url, download, process=True):
         if self.__class__.failure:
             raise RuntimeError(self.__class__.failure)
         return {"formats": [{}], "duration": 51, "display_id": REF.shortcode}
@@ -96,3 +103,90 @@ def test_transport_failure_does_not_silently_rotate_to_another_proxy(tmp_path, m
         instagram_public.fetch_public_reel(REF, settings)
     assert calls == []
     assert len(FakeYDL.instances) == 1
+
+
+def _system_settings(tmp_path, monkeypatch, available=True, port=10808):
+    settings = Settings(data_dir=tmp_path)
+    settings.ensure_dirs()
+    (tmp_path / "instagram_proxy.json").write_text(json.dumps({
+        "mode": "system", "system_port": port,
+    }))
+    checks = []
+    monkeypatch.setattr(instagram_proxy, "system_v2ray_available",
+                        lambda p: checks.append(p) or available)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("System V2Ray must not access the public proxy pool")
+
+    for name in ("enabled", "selected_proxy", "select_next", "proxy_url",
+                 "retryable", "failed", "succeeded"):
+        monkeypatch.setattr(proxy_pool, name, forbidden)
+    return settings, checks
+
+
+@pytest.mark.parametrize("fetch,ref", PROVIDERS)
+@pytest.mark.parametrize("rotation", ["0", "1"])
+@pytest.mark.parametrize("port", [10808, 20808])
+def test_system_route_pins_both_download_stages(tmp_path, monkeypatch, fetch, ref, rotation, port):
+    settings, checks = _system_settings(tmp_path, monkeypatch, port=port)
+    monkeypatch.setenv("REEL_PROXY_ROTATION", rotation)
+    _install_fake_ytdlp(monkeypatch)
+    stages = []
+
+    class ObservedYDL(FakeYDL):
+        def extract_info(self, *args, **kwargs):
+            stages.append(("extract", self.options["proxy"]))
+            # A settings change during extraction must not switch the download route.
+            (tmp_path / "instagram_proxy.json").write_text('{"mode":"public"}')
+            return super().extract_info(*args, **kwargs)
+
+        def process_ie_result(self, *args, **kwargs):
+            stages.append(("download", self.options["proxy"]))
+            return super().process_ie_result(*args, **kwargs)
+
+    monkeypatch.setattr(sys.modules["yt_dlp"], "YoutubeDL", ObservedYDL)
+    media = fetch(ref, settings)
+    assert media.video_path.is_file()
+    assert checks == [port]
+    assert len(FakeYDL.instances) == 1
+    expected = f"socks5h://127.0.0.1:{port}"
+    assert stages == [("extract", expected), ("download", expected)]
+    options = FakeYDL.instances[0].options
+    assert options["nocheckcertificate"] is False
+    assert options["cookiefile"] is None
+    assert options["cookiesfrombrowser"] is None
+
+
+@pytest.mark.parametrize("fetch,ref", PROVIDERS)
+def test_missing_system_route_fails_before_network_extraction(tmp_path, monkeypatch, fetch, ref):
+    settings, checks = _system_settings(tmp_path, monkeypatch, available=False)
+    _install_fake_ytdlp(monkeypatch)
+    with pytest.raises(ReelError) as err:
+        fetch(ref, settings)
+    assert err.value.code == "system_proxy_unavailable"
+    assert checks == [10808]
+    assert FakeYDL.instances == []
+
+
+@pytest.mark.parametrize("fetch,ref", PROVIDERS)
+def test_system_transport_failure_never_falls_back(tmp_path, monkeypatch, fetch, ref):
+    settings, checks = _system_settings(tmp_path, monkeypatch)
+    _install_fake_ytdlp(monkeypatch, "SSL handshake operation timed out")
+    with pytest.raises(ReelError) as err:
+        fetch(ref, settings)
+    assert err.value.code == "tls_handshake_timeout"
+    assert checks == [10808]
+    assert len(FakeYDL.instances) == 1
+    assert FakeYDL.instances[0].options["proxy"] == "socks5h://127.0.0.1:10808"
+    assert not list(settings.cache_dir.rglob("video.*"))
+
+
+@pytest.mark.parametrize("fetch,ref", PROVIDERS)
+def test_default_public_mode_with_rotation_disabled_preserves_environment_route(tmp_path, monkeypatch, fetch, ref):
+    settings = Settings(data_dir=tmp_path)
+    settings.ensure_dirs()
+    monkeypatch.setenv("REEL_PROXY_ROTATION", "0")
+    _install_fake_ytdlp(monkeypatch)
+    media = fetch(ref, settings)
+    assert media.video_path.is_file()
+    assert "proxy" not in FakeYDL.instances[0].options
