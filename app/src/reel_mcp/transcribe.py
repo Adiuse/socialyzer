@@ -15,6 +15,7 @@ import numpy as np
 from .config import Settings
 
 _model = None
+_model_key = None
 _model_lock = threading.Lock()
 
 
@@ -23,13 +24,19 @@ def available() -> bool:
 
 
 def _get_model(settings: Settings):
-    global _model
+    global _model, _model_key
+    key = (settings.whisper_model, settings.whisper_device, settings.whisper_compute_type)
     with _model_lock:
-        if _model is None:
+        if _model is None or _model_key != key:
             from faster_whisper import WhisperModel
 
+            # Keep only one cached model. Release the old one before loading a
+            # larger model, and never cache a failed load under the new key.
+            _model = None
+            _model_key = None
             _model = WhisperModel(settings.whisper_model, device=settings.whisper_device,
                                   compute_type=settings.whisper_compute_type)
+            _model_key = key
         return _model
 
 
