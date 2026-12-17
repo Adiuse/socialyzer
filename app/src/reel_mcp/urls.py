@@ -99,7 +99,31 @@ def parse_youtube_url(raw: str) -> YouTubeRef:
     return YouTubeRef(video_id=video_id, url=f"https://www.youtube.com/watch?v={video_id}")
 
 
-def parse_media_url(raw: str) -> ReelRef | YouTubeRef:
+@dataclass(frozen=True)
+class BilibiliRef:
+    video_id: str
+    url: str
+
+
+def parse_bilibili_url(raw: str) -> BilibiliRef:
+    bad = ReelError("invalid_url", "Expected a public Bilibili video URL.")
+    raw = (raw or "").strip()
+    try:
+        parts = urlsplit(raw if "://" in raw else "https://" + raw)
+        if (parts.scheme not in ("http", "https") or
+                parts.hostname not in {"bilibili.com", "www.bilibili.com", "m.bilibili.com"} or
+                parts.username or parts.password or parts.port is not None):
+            raise bad
+    except ValueError:
+        raise bad
+    match = re.fullmatch(r"/(?:en/)?video/(BV[A-Za-z0-9]{10})/?", parts.path)
+    if not match:
+        raise bad
+    video_id = match.group(1)
+    return BilibiliRef(video_id, f"https://www.bilibili.com/video/{video_id}/")
+
+
+def parse_media_url(raw: str) -> ReelRef | YouTubeRef | BilibiliRef:
     """Route a supported Instagram or YouTube URL to its strict parser."""
     candidate = (raw or "").strip()
     if "://" not in candidate:
@@ -110,5 +134,9 @@ def parse_media_url(raw: str) -> ReelRef | YouTubeRef:
         host = ""
     if host in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}:
         return parse_youtube_url(raw)
-    return parse_reel_url(raw)
+    if host in {"bilibili.com", "www.bilibili.com", "m.bilibili.com"}:
+        return parse_bilibili_url(raw)
+    if host in _HOSTS:
+        return parse_reel_url(raw)
+    raise ReelError("invalid_url", "Expected a public Instagram, YouTube or Bilibili video URL.")
 

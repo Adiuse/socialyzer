@@ -8,7 +8,8 @@ from .providers.instagram_public import fetch_public_reel
 from .providers.meta_oembed import fetch_oembed
 from .providers.user_file import resolve_user_file
 from .providers.youtube_public import fetch_public_video
-from .urls import ReelRef, YouTubeRef, parse_media_url
+from .urls import ReelRef, YouTubeRef, BilibiliRef, parse_media_url
+from .providers.bilibili_public import fetch_public_video as fetch_bilibili_video
 
 
 def resolve_media(url: str | None, video_file: str | None, settings: Settings) -> ReelMedia:
@@ -19,7 +20,7 @@ def resolve_media(url: str | None, video_file: str | None, settings: Settings) -
             try:
                 ref = parse_media_url(url)
             except ReelError:
-                media.notes.append("`url` ignored: not a supported Instagram or YouTube video link.")
+                media.notes.append("`url` ignored: not a supported Instagram, YouTube or Bilibili video link.")
             else:
                 if isinstance(ref, ReelRef):
                     media.metadata.update(platform="Instagram", shortcode=ref.shortcode, url=ref.url)
@@ -29,18 +30,18 @@ def resolve_media(url: str | None, video_file: str | None, settings: Settings) -
                     if settings.meta_access_token:
                         media.notes.append(note)
                 else:
-                    media.metadata.update(platform="YouTube", video_id=ref.video_id, url=ref.url)
+                    media.metadata.update(platform="Bilibili" if isinstance(ref, BilibiliRef) else "YouTube", video_id=ref.video_id, url=ref.url)
         return media
 
     if not url:
         raise ReelError(
             "missing_input",
-            "Pass `url` (a public Instagram or YouTube video link) or `video_file` (the name of an uploaded video).",
+            "Pass `url` (a public Instagram, YouTube or Bilibili video link) or `video_file` (the name of an uploaded video).",
             UPLOAD_HINT,
         )
 
     ref = parse_media_url(url)
-    if isinstance(ref, YouTubeRef):
+    if isinstance(ref, (YouTubeRef, BilibiliRef)):
         if not settings.public_fetch:
             raise ReelError(
                 "public_fetch_disabled",
@@ -48,7 +49,7 @@ def resolve_media(url: str | None, video_file: str | None, settings: Settings) -
                 "Upload the video file using `video_file` instead.",
                 UPLOAD_HINT,
             )
-        return fetch_public_video(ref, settings)
+        return fetch_bilibili_video(ref, settings) if isinstance(ref, BilibiliRef) else fetch_public_video(ref, settings)
 
     # Preserve the existing Instagram oEmbed and disabled-fetch behavior exactly.
     official, note = fetch_oembed(ref, settings)
