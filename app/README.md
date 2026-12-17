@@ -258,6 +258,17 @@ reel-breakdown/    mcp-use MCP App (TypeScript): analyse-reel tool + React view;
 [MIT](LICENSE)
 
 
+## Choose the Whisper model in the WebUI
+
+Under Analysis settings, select a multilingual Whisper model (tiny, base, small, medium,
+large-v2, large-v3 or turbo / large-v3-turbo), or leave **System default** to use
+`REEL_WHISPER_MODEL`. The selection is remembered in the browser and applies to the next
+analysis job; it does not change the server environment or MCP settings. The model
+is downloaded and cached on first use. Switching models reloads the transcription engine
+as needed without restarting the WebUI. Larger models can take significantly longer and
+require more memory, especially on CPU. The completed report records the model used
+for available transcripts.
+
 ## Local WebUI report downloads and deletion
 
 New reports with an audio track retain the extracted 16 kHz, mono, signed 16-bit PCM
