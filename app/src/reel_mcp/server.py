@@ -29,13 +29,13 @@ from .sources import resolve_media
 log = logging.getLogger("reel_mcp")
 
 INSTRUCTIONS = """\
-Tools for public Instagram Reels and YouTube videos (including Shorts). inspect_reel returns metadata, technical details and a poster frame; \
+Tools for public Instagram Reels, YouTube videos (including Shorts) and Bilibili videos. inspect_reel returns metadata, technical details and a poster frame; \
 analyse_reel returns key frames, a transcript and measured edit signals (cuts, transitions, pacing, \
 camera motion) for explaining visuals, editing, animation and transitions. Only reels from public \
 accounts can be fetched; private or login-walled reels are refused and this server never logs in. \
 When a video can't be fetched, ask the user to upload the video file and call again with video_file."""
 
-UrlArg = Annotated[str | None, Field(description="Public Instagram Reel or YouTube video/Shorts URL.")]
+UrlArg = Annotated[str | None, Field(description="Public Instagram Reel, YouTube video/Shorts or Bilibili video URL.")]
 FileArg = Annotated[str | None, Field(description="Fallback: name of a video the user uploaded at "
                                                   "<server MCP URL>/upload. Use when Instagram blocks retrieval.")]
 
@@ -84,7 +84,7 @@ def build_server(settings: Settings) -> MCPServer:
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
     )
     async def inspect_reel(url: UrlArg = None, video_file: FileArg = None, ctx: Context = None) -> CallToolResult:
-        """Retrieve a public Instagram Reel or YouTube video and return its metadata (creator, caption, posted date, view/like/
+        """Retrieve a public Instagram Reel, YouTube or Bilibili video and return its metadata (creator, caption, posted date, view/like/
         comment counts, audio), technical details (duration, resolution, aspect ratio, fps, codecs, size) and a
         poster frame. Private or login-walled videos are refused. If retrieval fails, ask the user to upload the
         video and pass video_file instead."""
@@ -118,7 +118,7 @@ def build_server(settings: Settings) -> MCPServer:
                                                           "that cannot display images.")] = True,
         ctx: Context = None,
     ) -> CallToolResult:
-        """Analyse a public Instagram Reel (or an uploaded video): returns key frames as images, a timestamped
+        """Analyse a public Instagram Reel, YouTube or Bilibili video (or an uploaded video): returns key frames as images, a timestamped
         transcript, and measured editing signals (shots, cut timestamps, transitions such as hard cut, dissolve,
         fade, flash and whip/motion cuts, pacing, camera pans/tilts, motion level), plus a guide for explaining
         the visuals, editing, animation and transitions. Private or login-walled reels are refused; use
