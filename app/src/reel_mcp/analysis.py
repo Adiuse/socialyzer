@@ -105,7 +105,9 @@ def inspect(media: ReelMedia, include_poster: bool = True, frame_width: int = 51
 
 def analyse(media: ReelMedia, settings: Settings, *, max_frames: int = 12, frame_width: int = 512,
             transcribe: bool = True, include_frames: bool = True,
+            audio_output: Path | None = None,
             progress: Progress = lambda p, m: None) -> tuple[dict, list[Frame]]:
+    """Analyse media; optionally retain the exact mono PCM WAV used for transcription."""
     mx.require_ffmpeg()
     progress(0.1, "Probing video")
     tech = mx.probe(media.video_path)
@@ -129,9 +131,13 @@ def analyse(media: ReelMedia, settings: Settings, *, max_frames: int = 12, frame
         if tech["audio"]:
             progress(0.6, "Measuring audio")
             audio.update(mx.audio_levels(media.video_path))
+            if transcribe or audio_output is not None:
+                # The caller owns a supplied output path; otherwise keep the WAV temporary.
+                wav = mx.extract_audio_wav(
+                    media.video_path, audio_output if audio_output is not None else workdir / "audio.wav", duration
+                )
             if transcribe:
                 progress(0.7, "Transcribing speech (first run downloads the model)")
-                wav = mx.extract_audio_wav(media.video_path, workdir / "audio.wav", duration)
                 audio["transcript"] = stt.transcribe(wav, settings)
             else:
                 audio["transcript"] = {"available": False, "note": "Skipped (transcribe=false)."}
