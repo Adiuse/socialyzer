@@ -51,13 +51,14 @@ def make_clip(tmp_path):
     return make
 
 
-def analyse_clip(client, clip, transcribe, keep_video=False):
+def analyse_clip(client, clip, transcribe, keep_video=False, whisper_model=None):
     response = client.post("/api/upload?filename=clip.mp4", headers=HEADERS, content=clip.read_bytes())
     assert response.status_code == 200, response.text
     upload = response.json()["video_file"]
     response = client.post("/api/jobs", headers=HEADERS, json={
         "video_file": upload, "max_frames": 2, "frame_width": 256,
         "transcribe": transcribe, "include_frames": True, "keep_video": keep_video,
+        **({"whisper_model": whisper_model} if whisper_model is not None else {}),
     })
     assert response.status_code == 202, response.text
     jid = response.json()["id"]
@@ -179,3 +180,41 @@ def test_delete_rejects_active_invalid_and_symlinked_reports(ui, tmp_path):
     assert client.delete(f"/api/jobs/{linked_id}", headers=HEADERS).status_code == 404
     assert (outside / "important").read_text() == "keep"
     assert [entry["id"] for entry in client.get("/api/history").json()] == [jid]
+
+
+def test_whisper_selection_is_applied_per_job_and_reported(ui, make_clip, monkeypatch):
+    webui, client = ui
+    seen = []
+    default_model = webui.SETTINGS.whisper_model
+
+    def fake_transcribe(wav, settings):
+        seen.append(settings.whisper_model)
+        return {"available": True, "model": settings.whisper_model, "language": "fa",
+                "language_probability": 1.0, "speech_detected": True, "text": "test",
+                "segments": [{"start_s": 0.0, "end_s": 1.0, "text": "test"}]}
+
+    monkeypatch.setattr(webui.analysis.stt, "transcribe", fake_transcribe)
+    status = client.get("/api/status").json()
+    assert status["whisper_model"] == default_model
+    assert {"tiny", "base", "small", "medium", "large-v3", "turbo"} <= set(status["whisper_models"])
+    clip = make_clip(True)
+    for selected, expected in [("medium", "medium"), ("tiny", "tiny"), (None, default_model)]:
+        job, _ = analyse_clip(client, clip, True, whisper_model=selected)
+        assert job["whisper_model"] == expected
+        assert job["summary"]["whisper_model"] == expected
+        jid = job["id"]
+        assert client.get(f"/api/files/{jid}/report.json").json()["audio"]["transcript"]["model"] == expected
+        assert f"Whisper model: {expected}" in client.get(f"/api/files/{jid}/report.md").text
+    assert seen == ["medium", "tiny", default_model]
+    assert webui.SETTINGS.whisper_model == default_model
+
+
+@pytest.mark.parametrize("invalid", ["../../model", "https://example.com/model", "unknown", "", [], 42])
+def test_whisper_model_rejects_untrusted_paths_and_invalid_values(ui, invalid):
+    webui, client = ui
+    response = client.post("/api/jobs", headers=HEADERS, json={
+        "video_file": "clip.mp4", "whisper_model": invalid,
+    })
+    assert response.status_code == 400
+    assert "Whisper model" in response.json()["error"]
+    assert webui.ACTIVE is None
