@@ -249,6 +249,8 @@ def render_analysis(report: dict) -> str:
         lines.append(f"Mean {au.get('mean_volume_db')} dBFS, peak {au.get('peak_volume_db')} dBFS, "
                      f"{au.get('silent_s')}s near-silent.")
         tr = au.get("transcript", {})
+        if tr.get("model"):
+            lines.append(f"Whisper model: {tr['model']}")
         if not tr.get("available"):
             lines.append(tr.get("note", "No transcript."))
         elif not tr["speech_detected"]:

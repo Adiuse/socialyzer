@@ -42,6 +42,9 @@ JOB_RE = re.compile(r'[0-9a-f]{32}')
 FILES = {'report.md','report.json','transcript.txt','transcript.srt','contact_sheet.jpg','analysis.zip','audio.wav'}
 VIDEO_RE = re.compile(r'video\.(mp4|mov|m4v|webm|mkv)')
 FRAME_RE = re.compile(r'frames/frame_[0-9]{2}\.jpg')
+# Only known multilingual model aliases may be selected over HTTP. The
+# operator's own model/path in REEL_WHISPER_MODEL remains the default.
+WHISPER_MODELS = ('tiny','base','small','medium','large-v2','large-v3','turbo')
 
 def now(): return datetime.now(timezone.utc).isoformat()
 def dump(path, obj):
@@ -127,7 +130,8 @@ def work(job, url, video_file, opts):
             raise ReelError('duration_limit',f'Video must be longer than zero and at most {SETTINGS.max_duration_s}s.')
         if source.video_path.stat().st_size>SETTINGS.max_video_mb*1024*1024:
             raise ReelError('size_limit',f'Video exceeds {SETTINGS.max_video_mb} MB.')
-        report,frames=analysis.analyse(source,SETTINGS,max_frames=opts['max_frames'],frame_width=opts['frame_width'],transcribe=opts['transcribe'],include_frames=opts['include_frames'],audio_output=staging/'audio.wav',progress=lambda p,m:update(job,p,m))
+        job_settings=replace(SETTINGS,whisper_model=opts['whisper_model'])
+        report,frames=analysis.analyse(source,job_settings,max_frames=opts['max_frames'],frame_width=opts['frame_width'],transcribe=opts['transcribe'],include_frames=opts['include_frames'],audio_output=staging/'audio.wav',progress=lambda p,m:update(job,p,m))
         update(job,.97,'Saving report, frames and ZIP')
         report,files=write_outputs(staging,report,frames,source.video_path,opts['keep_video'])
         if instagram:
@@ -135,7 +139,8 @@ def work(job, url, video_file, opts):
         if opts['transcribe'] and report.get('audio',{}).get('present') and not report.get('audio',{}).get('transcript',{}).get('available'):
             job['warning']='Transcription unavailable; inspect the report and server logs.'
         meta=report.get('metadata',{}); pace=report.get('editing',{}).get('pace',{}); tech=report.get('technical',{})
-        manifest={**public_job(job),'status':'done','progress':100,'message':'Report ready','elapsed_s':round(time.monotonic()-job['_start'],1),'finished_at':now(),'files':files,'frames':report['frames'],'summary':{'username':meta.get('username'),'shortcode':meta.get('shortcode'),'duration_s':tech.get('duration_s'),'size_mb':tech.get('size_mb'),'shots':pace.get('shot_count'),'transitions':pace.get('transition_count'),'language':report.get('audio',{}).get('transcript',{}).get('language')}}
+        transcript=report.get('audio',{}).get('transcript',{})
+        manifest={**public_job(job),'status':'done','progress':100,'message':'Report ready','elapsed_s':round(time.monotonic()-job['_start'],1),'finished_at':now(),'files':files,'frames':report['frames'],'summary':{'username':meta.get('username'),'shortcode':meta.get('shortcode'),'duration_s':tech.get('duration_s'),'size_mb':tech.get('size_mb'),'shots':pace.get('shot_count'),'transitions':pace.get('transition_count'),'language':transcript.get('language'),'whisper_model':transcript.get('model')}}
         dump(staging/'manifest.json',manifest); staging.rename(folder)
         with LOCK: job.update(manifest); ACTIVE=None
     except Exception as exc:
@@ -168,7 +173,7 @@ async def status(request):
     with LOCK:
         active=public_job(ACTIVE) if ACTIVE else None
         if active: active['elapsed_s']=round(time.monotonic()-ACTIVE['_start'],1)
-    return respond({'active':active,'max_duration_s':SETTINGS.max_duration_s,'max_upload_mb':min(SETTINGS.max_upload_mb,SETTINGS.max_video_mb),'whisper_model':SETTINGS.whisper_model,'device':SETTINGS.whisper_device,'proxy_rotation':proxy_pool.enabled(),'download_route':load_route_settings(SETTINGS.data_dir),'proxy':proxy_pool.status(SETTINGS.data_dir)})
+    return respond({'active':active,'max_duration_s':SETTINGS.max_duration_s,'max_upload_mb':min(SETTINGS.max_upload_mb,SETTINGS.max_video_mb),'whisper_model':SETTINGS.whisper_model,'whisper_models':WHISPER_MODELS,'device':SETTINGS.whisper_device,'proxy_rotation':proxy_pool.enabled(),'download_route':load_route_settings(SETTINGS.data_dir),'proxy':proxy_pool.status(SETTINGS.data_dir)})
 async def proxy_status(request):
     return respond(proxy_pool.status(SETTINGS.data_dir))
 
@@ -249,6 +254,9 @@ async def start(request):
             if len(raw)>16384: return respond({'error':'Request too large'},413)
         data=json.loads(raw)
         if not isinstance(data,dict): raise ValueError('Expected JSON object')
+        whisper_model=data.get('whisper_model')
+        if whisper_model is not None and (not isinstance(whisper_model,str) or whisper_model not in WHISPER_MODELS):
+            raise ValueError('Invalid Whisper model')
         url=data.get('url') or None; video_file=data.get('video_file') or None
         instagram=data.get('instagram')
         if sum((bool(url),bool(video_file),instagram is not None))!=1: raise ValueError('Select exactly one link, uploaded video or connected account video.')
@@ -259,13 +267,13 @@ async def start(request):
             if not isinstance(url,str) or len(url)>2048: raise ValueError('Invalid URL')
             url=parse_media_url(url).url
         if video_file and (not isinstance(video_file,str) or Path(video_file).name!=video_file or len(video_file)>100): raise ValueError('Invalid upload name')
-        opts={'max_frames':data.get('max_frames',12),'frame_width':data.get('frame_width',512),'transcribe':data.get('transcribe',True),'include_frames':data.get('include_frames',True),'keep_video':data.get('keep_video',False),'instagram':instagram}
+        opts={'max_frames':data.get('max_frames',12),'frame_width':data.get('frame_width',512),'transcribe':data.get('transcribe',True),'include_frames':data.get('include_frames',True),'keep_video':data.get('keep_video',False),'instagram':instagram,'whisper_model':whisper_model if whisper_model is not None else SETTINGS.whisper_model}
         if type(opts['max_frames']) is not int or not 1<=opts['max_frames']<=16 or type(opts['frame_width']) is not int or opts['frame_width'] not in (256,384,512,768,1024): raise ValueError('Invalid frame settings')
         if any(type(opts[k]) is not bool for k in ('transcribe','include_frames','keep_video')): raise ValueError('Invalid options')
     except (ValueError,TypeError,ReelError) as e: return respond({'error':str(e)},400)
     with LOCK:
         if ACTIVE: return respond({'error':'Another analysis is running','id':ACTIVE['id']},409)
-        job={'id':uuid.uuid4().hex,'status':'running','progress':0,'message':'Queued','created_at':now(),'source':url or video_file or selected['url'],'instagram':instagram,'elapsed_s':0,'_start':time.monotonic()}
+        job={'id':uuid.uuid4().hex,'status':'running','progress':0,'message':'Queued','created_at':now(),'source':url or video_file or selected['url'],'instagram':instagram,'whisper_model':opts['whisper_model'],'elapsed_s':0,'_start':time.monotonic()}
         ACTIVE=job; FAILED=None
         EXEC.submit(work,job,url,video_file,opts)
         return respond(public_job(job),202)
