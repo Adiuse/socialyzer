@@ -81,6 +81,10 @@ def _access(media: ReelMedia) -> str:
         return "public Instagram reel (anonymous, no login)"
     if media.source == "instagram_account":
         return "Instagram video (user-authorized connected account)"
+    if media.source == "bilibili_public":
+        return "public Bilibili video (anonymous, no login)"
+    if media.source == "youtube_public":
+        return "public YouTube video (anonymous, no login)"
     return "user-supplied video file"
 
 
