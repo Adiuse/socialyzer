@@ -39,7 +39,7 @@ EXEC = ThreadPoolExecutor(max_workers=1, thread_name_prefix='reel-analysis')
 ACTIVE: dict[str, Any] | None = None
 FAILED: dict[str, Any] | None = None
 JOB_RE = re.compile(r'[0-9a-f]{32}')
-FILES = {'report.md','report.json','transcript.txt','transcript.srt','contact_sheet.jpg','analysis.zip'}
+FILES = {'report.md','report.json','transcript.txt','transcript.srt','contact_sheet.jpg','analysis.zip','audio.wav'}
 VIDEO_RE = re.compile(r'video\.(mp4|mov|m4v|webm|mkv)')
 FRAME_RE = re.compile(r'frames/frame_[0-9]{2}\.jpg')
 
@@ -94,10 +94,11 @@ def write_outputs(folder, report, frames, source_path, keep_video):
         video='video'+ext; shutil.copyfile(source_path,folder/video)
     files=['report.md','report.json','transcript.txt','transcript.srt']
     if entries: files+=['contact_sheet.jpg']+[f['file'] for f in entries]
-    # ZIP deliberately omits original video; it is independently downloadable.
+    # ZIP deliberately omits the original video and WAV; both are independently downloadable.
     with zipfile.ZipFile(folder/'analysis.zip','w',zipfile.ZIP_DEFLATED,compresslevel=3) as z:
         for name in files: z.write(folder/name,name)
     files+=['analysis.zip']
+    if (folder/'audio.wav').is_file(): files.append('audio.wav')
     if video: files.append(video)
     return report,files
 
@@ -126,7 +127,7 @@ def work(job, url, video_file, opts):
             raise ReelError('duration_limit',f'Video must be longer than zero and at most {SETTINGS.max_duration_s}s.')
         if source.video_path.stat().st_size>SETTINGS.max_video_mb*1024*1024:
             raise ReelError('size_limit',f'Video exceeds {SETTINGS.max_video_mb} MB.')
-        report,frames=analysis.analyse(source,SETTINGS,max_frames=opts['max_frames'],frame_width=opts['frame_width'],transcribe=opts['transcribe'],include_frames=opts['include_frames'],progress=lambda p,m:update(job,p,m))
+        report,frames=analysis.analyse(source,SETTINGS,max_frames=opts['max_frames'],frame_width=opts['frame_width'],transcribe=opts['transcribe'],include_frames=opts['include_frames'],audio_output=staging/'audio.wav',progress=lambda p,m:update(job,p,m))
         update(job,.97,'Saving report, frames and ZIP')
         report,files=write_outputs(staging,report,frames,source.video_path,opts['keep_video'])
         if instagram:
@@ -150,7 +151,13 @@ def work(job, url, video_file, opts):
 
 def safe_manifest(jid):
     if not JOB_RE.fullmatch(jid): return None
-    try: return json.loads((REPORTS/jid/'manifest.json').read_text(encoding='utf-8'))
+    folder=REPORTS/jid
+    path=folder/'manifest.json'
+    try:
+        if folder.is_symlink() or path.is_symlink() or not folder.is_dir(): return None
+        manifest=json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(manifest,dict) or manifest.get('id')!=jid: return None
+        return manifest
     except (OSError,ValueError): return None
 
 def respond(obj,status=200): return JSONResponse(obj,status_code=status)
@@ -191,6 +198,29 @@ async def get_job(request):
             out=public_job(ACTIVE); out['elapsed_s']=round(time.monotonic()-ACTIVE['_start'],1); return respond(out)
         if FAILED and FAILED['id']==jid: return respond(FAILED)
     m=safe_manifest(jid); return respond(m) if m else respond({'error':'Job not found'},404)
+
+def remove_report(jid):
+    """Delete only a completed report directory, never an active job or shared media."""
+    with LOCK:
+        if not JOB_RE.fullmatch(jid):
+            return respond({'error':'Report not found'},404)
+        if ACTIVE and ACTIVE['id']==jid:
+            return respond({'error':'Report is still being generated'},409)
+        manifest=safe_manifest(jid)
+        if not manifest or manifest.get('status')!='done':
+            return respond({'error':'Report not found'},404)
+        folder=REPORTS/jid
+        try:
+            # rmtree does not follow directory symlinks inside the report.
+            shutil.rmtree(folder)
+        except OSError:
+            LOG.exception('Could not delete report %s',jid)
+            return respond({'error':'Could not completely delete report from disk'},500)
+        return respond({'ok':True,'id':jid})
+
+async def delete_report(request):
+    return await asyncio.to_thread(remove_report,request.path_params['jid'])
+
 async def upload(request):
     limit=min(SETTINGS.max_upload_mb,SETTINGS.max_video_mb)*1024*1024
     try:
@@ -247,6 +277,8 @@ async def download(request):
     if not path.is_file() or not path.resolve().is_relative_to((REPORTS/jid).resolve()): return respond({'error':'Not found'},404)
     if request.query_params.get('inline')=='1' and (name.endswith('.jpg') or name=='report.md'):
         return FileResponse(path,media_type='image/jpeg' if name.endswith('.jpg') else 'text/plain; charset=utf-8')
+    if name=='audio.wav':
+        return FileResponse(path,filename=path.name,media_type='audio/wav')
     return FileResponse(path,filename=path.name)
 
 
@@ -334,7 +366,7 @@ async def lifespan(app):
     finally:
         await INSTAGRAM_BROWSER.close()
 
-app=Starlette(lifespan=lifespan,routes=[Route('/',home),Route('/instagram',instagram_page),Route('/api/instagram/{operation}',instagram_request,methods=['GET','POST']),Route('/api/instagram/{account_id}/{operation}',instagram_request,methods=['GET','POST']),Route('/api/status',status),Route('/api/proxies',proxy_status),Route('/api/proxies/refresh',proxy_refresh,methods=['POST']),Route('/api/proxies/next',proxy_next,methods=['POST']),Route('/api/history',history),Route('/api/jobs/{jid}',get_job),Route('/api/upload',upload,methods=['POST']),Route('/api/jobs',start,methods=['POST']),Route('/api/files/{jid}/{name:path}',download)])
+app=Starlette(lifespan=lifespan,routes=[Route('/',home),Route('/instagram',instagram_page),Route('/api/instagram/{operation}',instagram_request,methods=['GET','POST']),Route('/api/instagram/{account_id}/{operation}',instagram_request,methods=['GET','POST']),Route('/api/status',status),Route('/api/proxies',proxy_status),Route('/api/proxies/refresh',proxy_refresh,methods=['POST']),Route('/api/proxies/next',proxy_next,methods=['POST']),Route('/api/history',history),Route('/api/jobs/{jid}',get_job),Route('/api/jobs/{jid}',delete_report,methods=['DELETE']),Route('/api/upload',upload,methods=['POST']),Route('/api/jobs',start,methods=['POST']),Route('/api/files/{jid}/{name:path}',download)])
 
 async def local_only(request,call_next):
     if request.headers.get('host','') not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}'):
