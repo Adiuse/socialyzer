@@ -258,6 +258,19 @@ reel-breakdown/    mcp-use MCP App (TypeScript): analyse-reel tool + React view;
 [MIT](LICENSE)
 
 
+## Local WebUI report downloads and deletion
+
+New reports with an audio track retain the extracted 16 kHz, mono, signed 16-bit PCM
+`audio.wav` used for Whisper, even when transcription is disabled. Choose **Download audio (WAV)**
+in the report actions. Videos without an audio track do not offer this download. WAV and the optional
+original video are separate downloads, outside the analysis ZIP. The WAV uses roughly 115 MB per hour
+of audio; older reports must be analysed again to obtain an audio download.
+
+Choose **Delete report** in recent reports or report actions and confirm to permanently
+remove that report directory under `reports/<job id>/`, including its audio, ZIP, frames,
+transcript and optional saved video. This does not delete source uploads, shared media
+caches or any other report. Those source files follow their existing retention policies.
+
 ## Connected Instagram accounts (local WebUI)
 
 Install the Instagram provider into the existing virtual environment:
